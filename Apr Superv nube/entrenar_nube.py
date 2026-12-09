@@ -328,8 +328,13 @@ class Datos:
         escala = (suma2 / n - media * media).clamp_min(0).sqrt().clamp_min(1e-6)
         return media.float(), escala.float()
 
-    def vista(self, n_vec, horizonte, h_pasado, n_fourier=0, n_rayos=0):
-        """(tensor (M, dim) normalizado, media, escala) de una configuración."""
+    def vista(self, n_vec, horizonte, h_pasado, n_fourier=0, n_rayos=0,
+              norma=None):
+        """(tensor (M, dim) normalizado, media, escala) de una configuración.
+
+        'norma' = (media, escala) ya fijadas: para AFINAR una red ya entrenada
+        hay que normalizar las entradas igual que cuando aprendió, no con las
+        estadísticas del dataset nuevo."""
         import torch
         n_fourier = min(int(n_fourier), self.n_f_max)
         n_rayos = int(n_rayos) if self.con_rayos else 0
@@ -349,7 +354,12 @@ class Datos:
         for j in range(n_vec):
             a = ini + j * vec.DIM_VECINO
             V[:, a:a + vec.DIM_VECINO] *= vivos[:, j:j + 1]
-        media, escala = self._media_escala(V)
+        if norma is None:
+            media, escala = self._media_escala(V)
+        else:
+            import torch as _t
+            media, escala = (_t.as_tensor(np.asarray(n), dtype=_t.float32,
+                                          device=V.device) for n in norma)
         V.sub_(media).div_(escala)
         return V, media.to(self.device), escala.to(self.device)
 
@@ -432,7 +442,8 @@ def _guardar_checkpoint(ruta, c, dim_entrada, epoca, red, opt, plani,
 
 
 def entrenar_config(V, datos, c, device, criba=None, enfasis=1.0, aviso=None,
-                    checkpoint=None, pausa=None, cada_checkpoint=10):
+                    checkpoint=None, pausa=None, cada_checkpoint=10,
+                    estado_inicial=None):
     """Entrena una red y devuelve (mejor_state_dict, mejor_val, épocas hechas).
 
     'aviso' es una función opcional que se llama al final de cada época con
@@ -444,7 +455,11 @@ def entrenar_config(V, datos, c, device, criba=None, enfasis=1.0, aviso=None,
 
     Con 'checkpoint' guarda periódicamente el estado completo. Si además existe
     el fichero indicado por 'pausa', guarda al terminar la época actual y lanza
-    EntrenamientoPausado. Una llamada posterior continúa por la siguiente."""
+    EntrenamientoPausado. Una llamada posterior continúa por la siguiente.
+
+    'estado_inicial' (un state_dict) arranca de una red ya entrenada en vez de
+    pesos al azar: es el AFINADO de dart_afinar.py. Si hay checkpoint, manda el
+    checkpoint."""
     import copy
     import torch
 
@@ -454,6 +469,8 @@ def entrenar_config(V, datos, c, device, criba=None, enfasis=1.0, aviso=None,
                     c["dropout"], c["activacion"],
                     c.get("normalizacion", "no"),
                     c.get("residual", False)).to(device)
+    if estado_inicial is not None:
+        red.load_state_dict(estado_inicial)
     if c.get("optimizador", "adamw") == "sgd":
         opt = torch.optim.SGD(red.parameters(),
                               lr=c["lr"] * ent.FACTOR_LR_SGD, momentum=0.9,

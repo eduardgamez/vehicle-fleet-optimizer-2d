@@ -1,0 +1,67 @@
+{
+ "taskGroups": [
+  {
+   "taskCount": 2,
+   "parallelism": 2,
+   "taskSpec": {
+    "runnables": [
+     {
+      "container": {
+       "imageUri": "europe-southwest1-docker.pkg.dev/flota-opt-893379/tdr/nube:latest",
+       "entrypoint": "python",
+       "commands": [
+        "generador_nube.py",
+        "--escenarios",
+        "1000",
+        "--semilla",
+        "0",
+        "--calidad",
+        "4",
+        "--opt",
+        "mixto",
+        "--veh",
+        "1-6,8",
+        "--workers",
+        "32",
+        "--sync-min",
+        "4",
+        "--mezcla",
+        "0.8,0.1,0.1",
+        "--tope-ordenes",
+        "400",
+        "--cerrar-parciales",
+        "--gemelos",
+        "2"
+       ]
+      }
+     }
+    ],
+    "computeResource": {
+     "cpuMilli": 32000,
+     "memoryMib": 120000
+    },
+    "maxRetryCount": 0,
+    "maxRunDuration": "86400s",
+    "environment": {
+     "variables": {
+      "TDR_BUCKET": "gs://flota-opt-893379-tdr",
+      "TDR_DATOS": "/datos"
+     }
+    }
+   }
+  }
+ ],
+ "allocationPolicy": {
+  "instances": [
+   {
+    "policy": {
+     "machineType": "c4-standard-32",
+     "provisioningModel": "SPOT"
+    }
+   }
+  ]
+ },
+ "logsPolicy": {
+  "destination": "CLOUD_LOGGING"
+ }
+}
