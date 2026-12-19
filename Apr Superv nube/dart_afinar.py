@@ -95,6 +95,7 @@ def resumen(carpeta=CARPETA):
 
 def main():
     import copy
+    import gc
     import time
     import numpy as np
     import torch
@@ -205,7 +206,10 @@ def main():
                 print("[fase10] %s: nota %.4f (base %.4f, época %s) · %.1f min"
                       % (etiqueta, fase10_nota, nota_base, ep_mejor,
                          segs / 60.0), flush=True)
-                del red, V
+                # 'aviso' guarda referencias a V y a la red: si no se suelta,
+                # la tarea siguiente tiene dos copias en la GPU y no cabe.
+                del red, V, aviso, _estado, base
+                gc.collect()
                 torch.cuda.empty_cache()
         del datos
         torch.cuda.empty_cache()
