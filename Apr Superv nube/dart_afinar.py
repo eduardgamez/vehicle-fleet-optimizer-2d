@@ -93,11 +93,91 @@ def resumen(carpeta=CARPETA):
                  "/".join(r["mejor_epoca"] for r in rs)))
 
 
-def main():
+def afinar(datos, cid, clave, semilla, args, device, flotas, opts, nota_base,
+           marca="fase10", liberar=False):
+    """Afina con 'datos' la red de la fase 9 (cid, semilla) y guarda en
+    args.salida la época con mejor nota en bucle cerrado. Devuelve (nota, época
+    elegida, épocas hechas, segundos).
+
+    Con 'liberar' se suelta el superset de la GPU en cuanto se ha sacado la
+    vista de esta configuración (el que llama ya no puede reutilizar 'datos')."""
     import copy
-    import gc
     import time
     import numpy as np
+    import torch
+    import entrenar_nube as EN
+
+    base = torch.load(os.path.join(
+        ORIGEN, "mejor_%s_s%d.pt" % (cid, semilla)),
+        map_location="cpu", weights_only=False)
+    c = dict(base["config"]["hiperparametros"])
+    c["epocas"] = args.epocas
+    c["lr"] = args.lr_afinado
+    torch.manual_seed(semilla)
+    torch.cuda.manual_seed_all(semilla)
+    np.random.seed(semilla)
+    V, media, escala = datos.vista(
+        c["n_vecinos"], c["horizonte"], c["h_pasado"],
+        c["n_fourier"], c["n_rayos"],
+        norma=(base["media"], base["escala"]))
+    if liberar:
+        datos.X = datos.TC = None
+        torch.cuda.empty_cache()
+    etiqueta = "%s_s%d" % (clave, semilla)
+    checkpoint = os.path.join(args.salida, "checkpoints",
+                              etiqueta + ".checkpoint.pt")
+    ruta_mejor = os.path.join(args.salida,
+                              "mejor_%s.pt" % etiqueta)
+
+    def aviso(ep, _val, red, _mejor):
+        # La nota se guarda en el .pt (guardar_mejor no pisa uno
+        # mejor), así que sobrevive a un apagón igual que el
+        # checkpoint.
+        if ep % args.cada_nota and ep != args.epocas:
+            return False
+        estado = copy.deepcopy(red.state_dict())
+        nota = EN.nota_de(red, estado, media, escala, device,
+                          flotas, opts, c)
+        red.train()
+        cfg = dict(c, epoca_elegida=ep)
+        EN.guardar_mejor(args.salida, etiqueta,
+                         (nota, _val, cfg, media.cpu().numpy(),
+                          escala.cpu().numpy(),
+                          {n: t.detach().cpu()
+                           for n, t in estado.items()},
+                          V.shape[1]))
+        print("[%s] %s época %d: nota %.4f (base %.4f)"
+              % (marca, etiqueta, ep, nota, nota_base), flush=True)
+        return False
+
+    ini = time.perf_counter()
+    red, _estado, _val, eps = EN.entrenar_config(
+        V, datos, c, device, enfasis=args.enfasis, aviso=aviso,
+        checkpoint=checkpoint,
+        cada_checkpoint=args.cada_checkpoint,
+        estado_inicial=base["state_dict"])
+    segs = round(getattr(red, "_segundos_entrenamiento",
+                         time.perf_counter() - ini), 1)
+    mejor = torch.load(ruta_mejor, map_location="cpu",
+                       weights_only=False)["config"]
+    nota = float(mejor["nota_rollout"])
+    ep_mejor = mejor["hiperparametros"].get("epoca_elegida", -1)
+    return nota, ep_mejor, int(eps), segs
+
+
+def borrar_checkpoint(salida, etiqueta):
+    """Se llama DESPUÉS de anotar la fila: así un corte entre medias no pierde
+    nada."""
+    ruta = os.path.join(salida, "checkpoints", etiqueta + ".checkpoint.pt")
+    for parcial in (ruta, ruta + ".json", ruta + ".prev"):
+        try:
+            os.remove(parcial)
+        except FileNotFoundError:
+            pass
+
+
+def main():
+    import gc
     import torch
     import entrenar_nube as EN
     import escenarios as esc
@@ -139,76 +219,19 @@ def main():
                 if datos is None:
                     datos = EN.Datos(MUESTRAS[cond], device, 1.0, None,
                                      en_cpu=args.en_cpu)
-                base = torch.load(os.path.join(
-                    ORIGEN, "mejor_%s_s%d.pt" % (cid, semilla)),
-                    map_location="cpu", weights_only=False)
-                c = dict(base["config"]["hiperparametros"])
-                c["epocas"] = args.epocas
-                c["lr"] = args.lr_afinado
-                torch.manual_seed(semilla)
-                torch.cuda.manual_seed_all(semilla)
-                np.random.seed(semilla)
-                V, media, escala = datos.vista(
-                    c["n_vecinos"], c["horizonte"], c["h_pasado"],
-                    c["n_fourier"], c["n_rayos"],
-                    norma=(base["media"], base["escala"]))
-                etiqueta = "%s_s%d" % (clave, semilla)
-                checkpoint = os.path.join(args.salida, "checkpoints",
-                                          etiqueta + ".checkpoint.pt")
-                ruta_mejor = os.path.join(args.salida,
-                                          "mejor_%s.pt" % etiqueta)
                 nota_base = notas_base.get((cid, semilla), 0.0)
-
-                def aviso(ep, _val, red, _mejor):
-                    # La nota se guarda en el .pt (guardar_mejor no pisa uno
-                    # mejor), así que sobrevive a un apagón igual que el
-                    # checkpoint.
-                    if ep % args.cada_nota and ep != args.epocas:
-                        return False
-                    estado = copy.deepcopy(red.state_dict())
-                    nota = EN.nota_de(red, estado, media, escala, device,
-                                      flotas, opts, c)
-                    red.train()
-                    cfg = dict(c, epoca_elegida=ep)
-                    EN.guardar_mejor(args.salida, etiqueta,
-                                     (nota, _val, cfg, media.cpu().numpy(),
-                                      escala.cpu().numpy(),
-                                      {n: t.detach().cpu()
-                                       for n, t in estado.items()},
-                                      V.shape[1]))
-                    print("[fase10] %s época %d: nota %.4f (base %.4f)"
-                          % (etiqueta, ep, nota, nota_base), flush=True)
-                    return False
-
-                ini = time.perf_counter()
-                red, _estado, _val, eps = EN.entrenar_config(
-                    V, datos, c, device, enfasis=args.enfasis, aviso=aviso,
-                    checkpoint=checkpoint,
-                    cada_checkpoint=args.cada_checkpoint,
-                    estado_inicial=base["state_dict"])
-                segs = round(getattr(red, "_segundos_entrenamiento",
-                                     time.perf_counter() - ini), 1)
-                mejor = torch.load(ruta_mejor, map_location="cpu",
-                                   weights_only=False)["config"]
-                fase10_nota = float(mejor["nota_rollout"])
-                ep_mejor = mejor["hiperparametros"].get("epoca_elegida", -1)
+                nota, ep_mejor, eps, segs = afinar(
+                    datos, cid, clave, semilla, args, device, flotas, opts,
+                    nota_base)
                 _anotar(ruta_csv, dict(
                     id_config=cid, condicion=cond, semilla=semilla,
-                    nota_base=round(nota_base, 5),
-                    nota=round(fase10_nota, 5), mejor_epoca=ep_mejor,
-                    epocas=int(eps), segundos=segs))
-                for parcial in (checkpoint, checkpoint + ".json",
-                                checkpoint + ".prev"):
-                    try:
-                        os.remove(parcial)
-                    except FileNotFoundError:
-                        pass
+                    nota_base=round(nota_base, 5), nota=round(nota, 5),
+                    mejor_epoca=ep_mejor, epocas=eps, segundos=segs))
+                etiqueta = "%s_s%d" % (clave, semilla)
+                borrar_checkpoint(args.salida, etiqueta)
                 print("[fase10] %s: nota %.4f (base %.4f, época %s) · %.1f min"
-                      % (etiqueta, fase10_nota, nota_base, ep_mejor,
-                         segs / 60.0), flush=True)
-                # 'aviso' guarda referencias a V y a la red: si no se suelta,
-                # la tarea siguiente tiene dos copias en la GPU y no cabe.
-                del red, V, aviso, _estado, base
+                      % (etiqueta, nota, nota_base, ep_mejor, segs / 60.0),
+                      flush=True)
                 gc.collect()
                 torch.cuda.empty_cache()
         del datos

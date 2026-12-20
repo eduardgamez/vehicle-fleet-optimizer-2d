@@ -42,7 +42,7 @@ Para ejecutar el panel web en el navegador, inicia el servidor Flask:
 python3 server.py
 ```
 
-Abre tu navegador en `http://localhost:5000` para acceder a la interfaz web.
+Abre tu navegador en `http://localhost:5050` para acceder a la interfaz web.
 
 ---
 
@@ -213,7 +213,7 @@ por el más corto. Cada calidad fija ese peso:
 
 | Calidad | 1 | 2 | 3 | 4 | 5 |
 |:---:|:---:|:---:|:---:|:---:|:---:|
-| Peso | 1,9 | 1,6 | 1,3 | 1,1 | 1,0 |
+| Peso | 1,9 | 1,6 | 1,3 | 1,1 | 1,1 |
 
 A más calidad, peso más cercano a 1: rutas más óptimas y más cálculo. A menos
 calidad, peso mayor: más rápido y menos óptimo.
@@ -271,7 +271,7 @@ activación SiLU y dos vecinos como contexto. Su entrada tenía 46 valores y no
 incluía rayos de distancia al mapa. Sirvió para comprobar que todo el recorrido
 —generar, entrenar, cargar el modelo y conducir— funcionaba de extremo a extremo.
 Se conserva como `Apr Superv local/modelos/politica_local_original.pt`; el
-archivo `politica.pt` de esa carpeta es actualmente una copia del modelo final,
+archivo `politica.pt` de esa carpeta es actualmente una copia del modelo publicado,
 para que la interfaz antigua también pueda abrirlo.
 
 ## Ampliación de los datos en Google Cloud
@@ -328,7 +328,7 @@ sus pesos. El planteamiento local usó una configuración pequeña para validar 
 método. El ampliado trató esos valores como ejes de búsqueda y acabó con esta
 comparación:
 
-| Hiperparámetro | Qué controla | Primer modelo local | Modelo ampliado final |
+| Hiperparámetro | Qué controla | Primer modelo local | Modelo publicado (fase 8) |
 |---|---|---:|---:|
 | Capas ocultas | Cuántas transformaciones sucesivas hace la red | 4 | 5 |
 | Anchura | Neuronas por capa; aumenta capacidad y coste | 512 | 2.048 |
@@ -420,13 +420,19 @@ La búsqueda quedó registrada por fases:
 | 5 | Rejilla de 3–5 capas, dropout `0,2–0,4` y 480/640 épocas | 640 épocas ganó en 7 de 9 comparaciones. La mejor medida aislada fue `0,1312` con 5 capas y dropout `0,2`. |
 | 6 | Cuatro finalistas repetidas con tres semillas nuevas | Ganó `c5-d20-e640`: media `0,12509`, desviación `0,00687` y notas `0,12589`, `0,13307` y `0,11631`. |
 | 8 | Publicación de la mejor instancia de la configuración ganadora y apertura única de test | La semilla 2 quedó elegida antes de medir test. |
-| 9 | Doce configuraciones reentrenadas con las etiquetas de giro corregidas, tres semillas y 320 épocas | En curso. Se describe en «Revisión de las etiquetas de giro». |
+| 9 | Doce configuraciones reentrenadas con las etiquetas de giro corregidas, tres semillas y 320 épocas | La nota pasa de `0,125` a `0,294` en la misma red. La mejor media es `0,3034`, con 5 capas y tasa de aprendizaje `0,001`. |
+| 10 | Afinado con DART de las tres mejores de la fase 9, con un grupo de control | DART sube las tres a `0,356–0,373`; el control se queda en `0,301–0,310`. |
+| 11 | Dosis de DART: fuerza de la perturbación y cantidad de muestras | En curso. |
 
 Las fases 5 y 6 sumaron respectivamente 29 h 19 min y 25 h 26 min de tiempo de
 proceso medido. El tiempo de reloj dependió del paralelismo de hasta tres
 entrenamientos y de las pausas realizadas.
 
-## Modelo supervisado definitivo
+## Modelo publicado al cerrar la fase 8
+
+Este modelo es anterior a la corrección de las etiquetas de giro. Las redes de
+las fases 9 y 10 lo superan en selección, y la que se elija al terminar el ajuste
+de DART ocupará su lugar.
 
 La configuración elegida tiene 5 capas ocultas de 2.048 neuronas, activación
 GELU, LayerNorm, dropout `0,2` y 640 épocas. Se entrenó con AdamW, lote 2.048,
@@ -460,7 +466,7 @@ RTX 5060 Ti, tras un calentamiento de 8 escenarios:
 | Modelo | Nota | Llegan | Chocan | Tiempo para 400 escenarios | Media por escenario |
 |---|---:|---:|---:|---:|---:|
 | Primer modelo local | 0,01236 | 869/1.934 — 44,9 % | 1.924/1.934 — 99,5 % | 29,23 ± 0,12 s | 73,06 ms |
-| Modelo ampliado final | 0,12297 | 1.835/1.934 — 94,9 % | 1.831/1.934 — 94,7 % | 11,68 ± 0,03 s | 29,21 ms |
+| Modelo publicado (fase 8) | 0,12297 | 1.835/1.934 — 94,9 % | 1.831/1.934 — 94,7 % | 11,68 ± 0,03 s | 29,21 ms |
 
 El modelo ampliado multiplica la nota por 9,95, duplica aproximadamente la tasa
 de llegada y tarda 2,50 veces menos en completar este lote. El rollout deja de
@@ -468,29 +474,30 @@ consultar a los vehículos cuando llegan, mientras que el primer modelo mantiene
 muchos más activos hasta el límite de 300 segundos simulados. La cifra mide el
 sistema completo en este conjunto.
 
-El modelo definitivo está en `Apr Superv nube/datos/modelos/politica.pt`. La
+El modelo publicado está en `Apr Superv nube/datos/modelos/politica.pt`. La
 interfaz visual se abre con `Apr Superv nube/gui.bat` y lo selecciona por
 defecto.
 
 ## Diagnóstico del modelo en bucle cerrado
 
-Para entender de dónde vienen las colisiones se midió el modelo final sobre 150
-escenarios de selección y sobre 150 escenarios del propio conjunto de
-entrenamiento, comparando en estos últimos su recorrido con el del planificador
+Para entender de dónde vienen las colisiones se midió el modelo publicado sobre 150
+escenarios de selección y sobre 150 escenarios de las rutas generadas para
+entrenar (incluido el ~10 % reservado para validar), comparando en estos últimos su recorrido con el del planificador
 desde las mismas condiciones iniciales:
 
 | Medida | Resultado |
 |---|---:|
 | Vehículos que chocan en escenarios de selección | 95,4 % |
-| Vehículos que chocan en escenarios de entrenamiento | 92,7 % |
+| Vehículos que chocan en escenarios de las rutas generadas | 92,7 % |
 | Desvío mediano respecto al planificador a 1 s / 2 s / 5 s | 0,12 m / 0,31 m / 0,88 m |
 | Margen con el que conduce el planificador | 0,10 m al mapa, 0,15 m a otros vehículos |
 | Instante mediano del primer contacto | 4,2 s |
 | Primer contacto contra el mapa | 80 % de los casos |
 
-La tasa de colisión es casi la misma en escenarios ya vistos que en escenarios
-nuevos, así que el límite está en la conducción y no en la variedad de
-situaciones. A los dos segundos la red ya se ha separado de la ruta del
+Con este modelo la tasa de colisión es casi la misma en los dos grupos, lo que
+señala a la propia conducción. Al corregir las etiquetas apareció además una
+diferencia clara entre escenarios vistos y nuevos, que se mide en «Memoria y
+generalización». A los dos segundos la red ya se ha separado de la ruta del
 planificador más que el margen con el que este conduce, y a partir de ahí se
 encuentra en estados que el conjunto de datos no contiene: todas las rutas
 grabadas van centradas en su trayectoria ideal y ninguna muestra cómo volver a
@@ -545,18 +552,101 @@ que la fase 3:
   de controles de 3 y de 10 pasos, dropout `0,35` y tasa de aprendizaje `0,001`.
 
 Se entrena desde cero para que la nota de cada configuración refleje solo la
-configuración. Los resultados se añadirán aquí cuando termine la tanda.
+configuración. Estas son las medias de las tres semillas:
 
-## Siguiente paso: enseñar a recuperarse
+| Configuración | Nota media | Peor – mejor semilla |
+|---|---:|---:|
+| 5 × 2.048, tasa de aprendizaje `0,001` | 0,3034 | 0,2987 – 0,3095 |
+| 5 × 2.048, la campeona de la fase 6 | 0,2939 | 0,2901 – 0,3006 |
+| 4 × 2.048, la ganadora de la fase 3 | 0,2906 | 0,2899 – 0,2917 |
+| 5 × 2.048, 3 controles pasados | 0,2877 | 0,2787 – 0,3058 |
+| 5 × 2.048, dropout `0,35` | 0,2760 | 0,2674 – 0,2841 |
+| Seis configuraciones diversas de la fase 2 | 0,230 – 0,275 | 0,1989 – 0,2824 |
+| 5 × 2.048, 10 controles pasados | 0,2129 | 0,2073 – 0,2182 |
 
-El diagnóstico apunta a la acumulación de error como causa principal de las
-colisiones. La técnica prevista es **DART**: perturbar ligeramente al vehículo a
-lo largo de las rutas del planificador y grabar la maniobra con la que vuelve a
-su trayectoria, de modo que la red disponga de ejemplos de corrección. La
-magnitud de las perturbaciones se calibrará con el desvío que mida el modelo de
-la fase 9. **DAgger** —dejar conducir a la red y pedir al planificador la
-acción correcta en los estados que ella misma visita— queda como alternativa
-para las situaciones que DART no cubra.
+La campeona anterior multiplica su nota por 2,35 con la mitad de épocas. Las tres
+primeras quedan a una distancia parecida a la que separa unas semillas de otras,
+así que las tres pasan a la fase siguiente.
+
+### Memoria y generalización
+
+`diagnostico.py` mide la mejor red de la fase 9 (semilla 2) en 150 escenarios de
+cada grupo, ahora con las rutas de entrenamiento y las de validación separadas:
+
+| Grupo | Nota | Llegan | Chocan | Desvío mediano a 1 s / 2 s / 5 s |
+|---|---:|---:|---:|---:|
+| Entrenamiento | 0,659 | 99,7 % | 66,8 % | 0,09 m / 0,19 m / 0,42 m |
+| Validación | 0,342 | 99,4 % | 83,9 % | 0,22 m / 0,73 m / 2,39 m |
+| Selección | 0,323 | 98,7 % | 84,2 % | — |
+
+Hay dos límites a la vez. La red conduce bastante mejor en lo que ya ha visto, lo
+que indica sobreajuste. Y aun ahí choca en dos de cada tres casos, porque los
+errores pequeños se acumulan. Dentro de lo probado en la fase 9, las redes
+menores y el dropout más alto quedaron por debajo.
+
+## DART: enseñar a recuperarse
+
+Las rutas del planificador solo muestran una conducción ideal. **DART** añade
+ejemplos de corrección: perturba al vehículo a lo largo de esas rutas y enseña a
+la red la maniobra con la que vuelve a su trayectoria. `dart.py` lo hace a partir
+de las rutas ya calculadas, sin coste de nube:
+
+1. En cada instante de cada ruta aplica los controles del planificador con un
+   sesgo y un ruido aleatorios durante 0,3–2 s. El vehículo acaba desviado de
+   forma físicamente posible.
+2. Un optimizador en GPU calcula los controles que lo devuelven a la ruta en el
+   instante que le corresponde, lo que conserva la coordinación con la flota.
+3. Descarta los casos en los que el vehículo desviado o su recuperación tocan el
+   mapa o a otro vehículo.
+
+Salen 490.405 muestras de recuperación, tras descartar el 19,5 %, que se suman a
+las 612.770 originales. El desvío mediano es de 0,13 m y uno de cada diez supera
+los 0,85 m, en el orden del que comete la red en sus primeros segundos. Los
+escenarios de validación siguen apartados también aquí.
+
+### Fase 10: DART frente a un control
+
+`dart_afinar.py` sigue entrenando las tres mejores redes de la fase 9 durante 60
+épocas, con tasa de aprendizaje `0,0003` y sus tres semillas. El grupo de
+**control** recibe ese mismo entrenamiento extra solo con las muestras
+originales, para separar el efecto de DART del de entrenar más:
+
+| Red | Antes | Control | Con DART |
+|---|---:|---:|---:|
+| 5 × 2.048, tasa `0,001` | 0,3034 | 0,3095 | **0,3726** |
+| 5 × 2.048, tasa `0,003` | 0,2939 | 0,3009 | 0,3565 |
+| 4 × 2.048 | 0,2906 | 0,3024 | 0,3555 |
+
+DART supera al control en las nueve parejas de red y semilla, con una ventaja
+media de 0,05 a 0,06 por red. La época de cada afinado se elige entre seis
+mediciones sobre selección, lo que favorece un poco a ambos grupos por igual.
+
+El mismo diagnóstico, sobre la mejor configuración y la semilla 2, muestra qué
+cambia en la conducción:
+
+| Grupo | Nota antes → con DART | Chocan | Segundos tocando | Desvío a 5 s |
+|---|---:|---:|---:|---:|
+| Entrenamiento | 0,659 → 0,732 | 66,8 % → 63,4 % | 2,0 → 1,1 | 0,42 → 0,38 m |
+| Validación | 0,342 → 0,444 | 83,9 % → 79,1 % | 4,2 → 3,5 | 2,39 → 1,88 m |
+| Selección | 0,323 → 0,405 | 84,2 % → 80,5 % | 5,0 → 2,6 | — |
+
+La red choca menos y pasa menos tiempo en contacto. Cuatro de cada cinco
+vehículos siguen tocando algo en escenarios nuevos, de modo que las colisiones
+continúan siendo el problema principal.
+
+### Fase 11: cuánto DART
+
+La fase 10 usó una sola dosis. `dart_barrido.py` repite el afinado de la mejor
+red con la perturbación a la mitad, igual y al doble, y con la mitad, las mismas
+y el doble de muestras de recuperación, siempre con tres semillas. Los resultados
+se añadirán aquí cuando termine la tanda.
+
+**DAgger** —dejar conducir a la red y pedir al planificador la acción correcta en
+los estados que ella misma visita— queda como alternativa para las situaciones
+que DART no cubra.
+
+El conjunto de test ya se abrió en la fase 8. Cuando se mida en él el modelo
+nuevo, se presentará como una segunda apertura.
 
 # Parte III — Aprendizaje por refuerzo
 
