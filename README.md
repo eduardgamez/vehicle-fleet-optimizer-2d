@@ -422,7 +422,8 @@ La búsqueda quedó registrada por fases:
 | 8 | Publicación de la mejor instancia de la configuración ganadora y apertura única de test | La semilla 2 quedó elegida antes de medir test. |
 | 9 | Doce configuraciones reentrenadas con las etiquetas de giro corregidas, tres semillas y 320 épocas | La nota pasa de `0,125` a `0,294` en la misma red. La mejor media es `0,3034`, con 5 capas y tasa de aprendizaje `0,001`. |
 | 10 | Afinado con DART de las tres mejores de la fase 9, con un grupo de control | DART sube las tres a `0,356–0,373`; el control se queda en `0,301–0,310`. |
-| 11 | Dosis de DART: fuerza de la perturbación y cantidad de muestras | En curso. |
+| 11 | Dosis de DART: fuerza de la perturbación y cantidad de muestras | El doble de muestras sube la media a `0,389–0,390`; la fuerza apenas importa y la doble empeora algo. |
+| 12 | Afinado con DART a fondo: 3 y 4 muestras por instante, 100 épocas, tasa de aprendizaje y las otras dos redes | En curso. |
 
 Las fases 5 y 6 sumaron respectivamente 29 h 19 min y 25 h 26 min de tiempo de
 proceso medido. El tiempo de reloj dependió del paralelismo de hasta tres
@@ -638,8 +639,37 @@ continúan siendo el problema principal.
 
 La fase 10 usó una sola dosis. `dart_barrido.py` repite el afinado de la mejor
 red con la perturbación a la mitad, igual y al doble, y con la mitad, las mismas
-y el doble de muestras de recuperación, siempre con tres semillas. Los resultados
-se añadirán aquí cuando termine la tanda.
+y el doble de muestras de recuperación, siempre con tres semillas. La dosis
+normal reutiliza los tres afinados de la fase 10.
+
+Media de tres semillas en selección (base sin DART: `0,299–0,310`):
+
+| Perturbación \ Muestras | Mitad | Igual | Doble |
+| --- | ---: | ---: | ---: |
+| Mitad | 0,3451 | 0,3675 | 0,3889 |
+| Igual | 0,3490 | 0,3726 | **0,3896** |
+| Doble | 0,3446 | 0,3604 | 0,3775 |
+
+La cantidad de muestras manda: con cualquier perturbación, más muestras dan
+mejor nota, sin señales de techo todavía. La fuerza de la perturbación apenas
+importa entre la mitad y la normal, y la doble queda algo peor. Muchos afinados
+eligieron la última época evaluada (60), así que también podrían aprovechar más
+épocas.
+
+### Fase 12: afinado con DART a fondo
+
+Sigue la tendencia de la fase 11, con la perturbación normal, 100 épocas y tres
+semillas (`dart_barrido.py --tanda 12`). Son siete variantes y 21 entrenamientos:
+
+- **Cantidad:** tres y cuatro muestras de recuperación por instante. La dosis
+  doble se repite con 100 épocas para separar el efecto de las muestras del de
+  las épocas.
+- **Tasa de aprendizaje del afinado:** `0,0001` y `0,001`, además de la habitual
+  `0,0003`, con cuatro muestras por instante.
+- **Red:** las otras dos configuraciones de la fase 10, también con cuatro
+  muestras por instante.
+
+Los resultados se añadirán aquí cuando termine la tanda.
 
 **DAgger** —dejar conducir a la red y pedir al planificador la acción correcta en
 los estados que ella misma visita— queda como alternativa para las situaciones

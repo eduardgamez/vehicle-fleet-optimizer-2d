@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-FASE 11 · Dosis de DART: cuánto ruido y cuántas muestras de recuperación.
+FASES 11 y 12 · Dosis de DART: cuánto ruido y cuántas muestras de recuperación.
 
 La fase 10 demostró que DART mejora la conducción con UNA dosis elegida a
 priori. Aquí se repite el mismo afinado sobre la mejor configuración (2247d404,
@@ -18,6 +18,15 @@ Los datos se generan aquí mismo, una vez por nivel de ruido y copia (cada copia
 es dart.py con otra semilla): la cantidad 2 son las dos copias, la 1 es la
 primera y la 0,5, una de cada dos filas de la primera.
 
+FASE 12 (--tanda 12): en la 11 la nota subía con la cantidad sin llegar a un
+techo y muchos afinados eligieron su última época. Se sigue por ahí, con el
+ruido normal, 100 épocas y tres semillas:
+  · cantidades 3 y 4, y otra vez la 2: es el control que separa el efecto de
+    tener más muestras del de entrenar más;
+  · con la cantidad 4, la tasa de aprendizaje del afinado: 1e-4 y 1e-3 (la de
+    siempre es 3e-4);
+  · con la cantidad 4, las otras dos redes afinadas en la fase 10.
+
 Mismo reparto, reservas y checkpoints que las fases 9 y 10.
 
 Uso:
@@ -25,9 +34,11 @@ Uso:
     python dart_barrido.py --idt 1 --frac-vram 0.27
     python dart_barrido.py --idt 2 --frac-vram 0.27
     python dart_barrido.py --resumen
+    (y lo mismo con --tanda 12)
 """
 
 import json
+import math
 import os
 import statistics as st
 import subprocess
@@ -41,17 +52,28 @@ import dart
 import dart_afinar as da
 import fase3
 
-CARPETA = os.path.join(MODELOS_DIR, "fase11")
 DATOS = os.path.join(DATOS_DIR, "barrido_dart")
 CID = "2247d404"
-RUIDOS = (0.5, 1.0, 2.0)
-CANTIDADES = (0.5, 1.0, 2.0)
 YA_HECHA = (1.0, 1.0)                # fase 10
+# Tareas (config, ruido, cantidad, lr) de cada tanda, en grupos: de cada grupo
+# se hacen todas con una semilla antes de pasar a la siguiente.
+TANDAS = {
+    11: dict(carpeta=os.path.join(MODELOS_DIR, "fase11"), epocas=da.EPOCAS,
+             grupos=[[(CID, r, c, da.LR) for c in (0.5, 1.0, 2.0)
+                      for r in (0.5, 1.0, 2.0) if (r, c) != YA_HECHA]]),
+    12: dict(carpeta=os.path.join(MODELOS_DIR, "fase12"), epocas=100,
+             grupos=[[(CID, 1.0, c, da.LR) for c in (3.0, 4.0, 2.0)],
+                     [(CID, 1.0, 4.0, lr) for lr in (1e-4, 1e-3)]
+                     + [(cid, 1.0, 4.0, da.LR) for cid in da.CONFIGS
+                        if cid != CID]]),
+}
+NADA_PENDIENTE = 3                   # código de salida del proceso hijo
 PARTES = ("X", "TC", "Y", "val", "modo", "nveh")
 
 
-def nombre(ruido, cantidad):
-    return "r%g_c%g" % (ruido, cantidad)
+def nombre(ruido, cantidad, lr=da.LR):
+    n = "r%g_c%g" % (ruido, cantidad)
+    return n if lr == da.LR else n + "_lr%g" % lr
 
 
 def carpeta_copia(ruido, copia):
@@ -73,7 +95,7 @@ def leer_meta(carpeta):
 def generar(ruido, copia, salida):
     """dart.py en un proceso aparte (así devuelve su memoria de GPU). Deja el
     meta.json para el final, que es lo que da la copia por hecha."""
-    print("[fase11] generando ruido x%g, copia %d" % (ruido, copia), flush=True)
+    print("[dart] generando ruido x%g, copia %d" % (ruido, copia), flush=True)
     r = subprocess.run(
         [sys.executable, "dart.py", "--salida", salida,
          "--semilla", str(copia),
@@ -90,7 +112,7 @@ def generar(ruido, copia, salida):
 def preparar(ruido, cantidad, salida_reservas):
     """Carpeta de muestras de una dosis, o None si otro proceso está generando
     lo que falta."""
-    copias = (0, 1) if cantidad > 1 else (0,)
+    copias = range(math.ceil(cantidad))
     for copia in copias:
         origen = carpeta_copia(ruido, copia)
         clave = "datos_r%g" % ruido
@@ -145,25 +167,52 @@ def preparar(ruido, cantidad, salida_reservas):
     return destino
 
 
-def resumen(carpeta=CARPETA):
+def resumen(carpeta, tanda):
+    """Las dosis de la tanda y, como referencia, las ya medidas antes con las
+    que se compara (la fase 10 para la 11; la mejor de la 11 para la 12)."""
     grupos = {}
     for r in da._leer(carpeta):
-        grupos.setdefault(r["condicion"], []).append(r)
-    for r in da._leer(da.CARPETA):
-        if r["id_config"] == CID and r["condicion"] == "dart":
-            grupos.setdefault(nombre(*YA_HECHA), []).append(r)
-    print("%-10s %7s %7s %7s %2s %s" % ("dosis", "media", "peor", "mejor",
+        cond = r["condicion"]
+        if r["id_config"] != CID:
+            cond += "_" + r["id_config"]
+        grupos.setdefault(cond, []).append(r)
+    if tanda == 11:
+        for r in da._leer(da.CARPETA):
+            if r["id_config"] == CID and r["condicion"] == "dart":
+                grupos.setdefault(nombre(*YA_HECHA), []).append(r)
+    else:
+        for r in da._leer(TANDAS[11]["carpeta"]):
+            if r["condicion"] == nombre(1.0, 2.0):
+                grupos.setdefault("r1_c2_e60", []).append(r)
+    print("%-16s %7s %7s %7s %2s %s" % ("dosis", "media", "peor", "mejor",
                                         "n", "época"))
     for cond, rs in sorted(grupos.items(), key=lambda kv: -st.mean(
             float(r["nota"]) for r in kv[1])):
         n = [float(r["nota"]) for r in rs]
-        print("%-10s %7.4f %7.4f %7.4f %2d %s"
+        print("%-16s %7.4f %7.4f %7.4f %2d %s"
               % (cond, st.mean(n), min(n), max(n), len(n),
                  "/".join(r["mejor_epoca"] for r in rs)))
 
 
+def repartir():
+    """Hace cada entrenamiento en un proceso hijo nuevo, hasta que no quede
+    ninguno. Dentro de un mismo proceso, PyTorch no siempre devuelve la memoria
+    de GPU del entrenamiento anterior y el siguiente dataset grande no cabe."""
+    argv = [a for a in sys.argv[1:] if a != "--reanudar"]
+    primera = [a for a in sys.argv[1:] if a == "--reanudar"]
+    fallos = 0
+    while True:
+        r = subprocess.run([sys.executable, "-u", os.path.abspath(__file__),
+                            "--una"] + argv + primera).returncode
+        primera = []
+        if r == NADA_PENDIENTE:
+            return
+        fallos = fallos + 1 if r else 0
+        if fallos >= 3:
+            sys.exit("[dart_barrido] tres fallos seguidos: se para aquí")
+
+
 def main():
-    import gc
     import torch
     import entrenar_nube as EN
     import escenarios as esc
@@ -172,13 +221,22 @@ def main():
     ap.add_argument("--cada-checkpoint", dest="cada_checkpoint", type=int,
                     default=5)
     ap.add_argument("--cada-nota", dest="cada_nota", type=int, default=10)
-    ap.add_argument("--lr-afinado", dest="lr_afinado", type=float,
-                    default=da.LR)
-    ap.set_defaults(salida=CARPETA, epocas=da.EPOCAS)
+    ap.add_argument("--tanda", type=int, default=11, choices=sorted(TANDAS),
+                    help="11: ruido x cantidad; 12: más cantidad y más épocas")
+    ap.add_argument("--una", action="store_true",
+                    help="(interno) hacer un solo entrenamiento y salir")
+    ap.set_defaults(salida=None, epocas=None)
     args = ap.parse_args()
+    tanda = TANDAS[args.tanda]
+    marca = "fase%d" % args.tanda
+    args.salida = args.salida or tanda["carpeta"]
+    args.epocas = args.epocas or tanda["epocas"]
     fase3.asegurar(args.salida)
     if args.resumen:
-        resumen(args.salida)
+        resumen(args.salida, args.tanda)
+        return
+    if not args.una:
+        repartir()
         return
 
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -193,44 +251,47 @@ def main():
     notas_base = fase3.filas_hechas(da.ORIGEN)
     ruta_csv = os.path.join(args.salida, "fase10_t%d.csv" % args.idt)
 
-    # Todas las dosis con una semilla antes de pasar a la siguiente.
-    pend = [(s, r, c) for s in fase3.SEMILLAS for c in CANTIDADES
-            for r in RUIDOS if (r, c) != YA_HECHA]
+    pend = [(s,) + tarea for grupo in tanda["grupos"]
+            for s in fase3.SEMILLAS for tarea in grupo]
     while pend:
-        avance, sin_datos = False, []
-        for semilla, ruido, cantidad in pend:
-            cond = nombre(ruido, cantidad)
-            clave = "%s_%s" % (CID, cond)
+        sin_datos = []
+        for semilla, cid, ruido, cantidad, lr in pend:
+            cond = nombre(ruido, cantidad, lr)
+            clave = "%s_%s" % (cid, cond)
             if (clave, semilla) in da._hechas(args.salida):
                 continue
             carpeta = preparar(ruido, cantidad, args.salida)
             if carpeta is None:              # la está generando otro proceso
-                sin_datos.append((semilla, ruido, cantidad))
+                sin_datos.append((semilla, cid, ruido, cantidad, lr))
                 continue
             if not fase3._reservar(args.salida, clave, semilla):
                 continue
-            avance = True
-            nota_base = notas_base.get((CID, semilla), 0.0)
-            datos = EN.Datos(carpeta, device, 1.0, None, en_cpu=args.en_cpu)
-            nota, ep_mejor, eps, segs = da.afinar(
-                datos, CID, clave, semilla, args, device, flotas, opts,
-                nota_base, marca="fase11", liberar=True)
+            nota_base = notas_base.get((cid, semilla), 0.0)
+            try:
+                datos = EN.Datos(carpeta, device, 1.0, None, en_cpu=args.en_cpu)
+                args.lr_afinado = lr
+                nota, ep_mejor, eps, segs = da.afinar(
+                    datos, cid, clave, semilla, args, device, flotas, opts,
+                    nota_base, marca=marca, liberar=True)
+            except BaseException:
+                # Sin la reserva, otro intento sigue desde su checkpoint.
+                fase3._soltar(args.salida, clave, semilla)
+                raise
             da._anotar(ruta_csv, dict(
-                id_config=CID, condicion=cond, semilla=semilla,
+                id_config=cid, condicion=cond, semilla=semilla,
                 nota_base=round(nota_base, 5), nota=round(nota, 5),
                 mejor_epoca=ep_mejor, epocas=eps, segundos=segs))
             etiqueta = "%s_s%d" % (clave, semilla)
             da.borrar_checkpoint(args.salida, etiqueta)
-            print("[fase11] %s: nota %.4f (base %.4f, época %s) · %.1f min"
-                  % (etiqueta, nota, nota_base, ep_mejor, segs / 60.0),
+            print("[%s] %s: nota %.4f (base %.4f, época %s) · %.1f min"
+                  % (marca, etiqueta, nota, nota_base, ep_mejor, segs / 60.0),
                   flush=True)
-            del datos
-            gc.collect()
-            torch.cuda.empty_cache()
+            return
         pend = sin_datos
-        if pend and not avance:
+        if pend:
             time.sleep(20)
-    print("[fase11] no queda nada por hacer en este proceso", flush=True)
+    print("[%s] no queda nada por hacer en este proceso" % marca, flush=True)
+    sys.exit(NADA_PENDIENTE)
 
 
 if __name__ == "__main__":
