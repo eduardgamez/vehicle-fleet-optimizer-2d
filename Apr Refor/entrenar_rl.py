@@ -100,7 +100,7 @@ class Config:
     llegar: float = 1.0
     cerca: float = 0.2
     orientado: float = 0.2
-    avance: float = 0.1
+    acercarse: float = 0.02
     otros: float = 0.3
     superiores: float = 1.0
     peso_pref: float = 3.0
@@ -109,8 +109,8 @@ class Config:
         f = min(1.0, 2.0 * avance)
         return Premios(self.tiempo, self.gamma,
                        self.choque_ini + f * (self.choque - self.choque_ini),
-                       self.llegar, self.cerca, self.orientado, self.avance,
-                       self.otros, self.superiores)
+                       self.llegar, self.cerca, self.orientado,
+                       self.acercarse, self.otros, self.superiores)
 
     def vista(self):
         return Vista(self.n_vecinos, self.horizonte, self.h_pasado,

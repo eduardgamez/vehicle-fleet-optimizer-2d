@@ -54,7 +54,7 @@ def proponer(t, partida, horas):
         # Recompensa. No se busca cuánto cuesta el tiempo: es la unidad.
         gamma=t.suggest_float("gamma", 0.93, 0.99),
         choque=t.suggest_float("choque", 1.2, 8.0, log=True),
-        avance=t.suggest_float("avance", 0.02, 0.4, log=True),
+        acercarse=t.suggest_float("acercarse", 0.005, 0.1, log=True),
         otros=t.suggest_float("otros", 0.0, 1.0),
     )
     if partida == "cero":
@@ -104,7 +104,8 @@ def main():
             {k: getattr(d, k) for k in (
                 "ejecuta", "n_vecinos", "horizonte", "h_pasado", "guia", "lr",
                 "kl_obj", "repasos", "lote", "lam", "segundos", "dropout",
-                "weight_decay", "gamma", "choque", "avance", "otros") + (
+                "weight_decay", "gamma", "choque", "acercarse",
+                "otros") + (
                     red.ARQ + ("n_rayos",) if args.partida == "cero" else ())},
             entropia=1e-5, ruido=0.1 if args.partida == "dart" else 0.5))
     torch.backends.cuda.matmul.allow_tf32 = True

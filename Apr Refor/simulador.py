@@ -94,7 +94,7 @@ class Premios:
     llegar: float = 1.0
     cerca: float = 0.2           # por quedar centrado en la meta
     orientado: float = 0.2       # por quedar con el ángulo pedido
-    avance: float = 0.1          # por metro de camino recorrido hacia la meta
+    acercarse: float = 0.02      # por metro que se acerca, rodeando los muros
     otros: float = 0.3           # cuánto cuenta el tiempo de los de su nivel
     superiores: float = 1.0      # cuánto cuenta el de los que mandan sobre él
 
@@ -408,8 +408,9 @@ class Simulador:
         # a nadie le conviene que otro se estrelle.
         espera = (self.hay & ~self.llegado & ~recien).to(d.dtype)
         r = -pr.tiempo * DT * torch.einsum("eij,ej->ei", self.A, espera)
+        # Alejarse resta lo mismo, así que dar vueltas no da puntos.
         ruta = self._dist_ruta()
-        r = r + pr.avance * (self.ruta - ruta) * activo
+        r = r + pr.acercarse * (self.ruta - ruta) * activo
         self.ruta = torch.where(activo, ruta, self.ruta)
         mth = self.par["meta_th"]
         libre = torch.isnan(mth)

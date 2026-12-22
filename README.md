@@ -710,7 +710,7 @@ distancia y la dirección del camino hasta la meta, calculadas sobre el mapa.
 | Pasa un segundo sin llegar | Castigo pequeño. No hay otro por «no llegar» |
 | Choca | Lo peor posible: siempre más caro que esperar para siempre |
 | Llega | Premio, mayor cuanto más centrado y, después, mejor orientado |
-| Avanza por el camino a la meta | Premio pequeño que orienta al principio |
+| Se acerca a la meta | Premio ligero por metro, medido rodeando los muros. Alejarse lo resta |
 
 El tiempo que se castiga es el propio y el de los demás, según las preferencias:
 
