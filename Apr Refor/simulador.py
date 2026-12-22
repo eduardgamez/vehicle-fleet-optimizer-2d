@@ -26,9 +26,11 @@ import politica as pol
 from nucleo import DT
 from mapa import esquinas  # noqa: F401  (lo usa la interfaz)
 
-MODOS = pol.MODOS_OPT + ("grupos",)       # secuencial, global, prioridades, grupos
-COMUN, PREFERENTE, ABSOLUTO = 0, 1, 2     # tipos de grupo en el modo «grupos»
-SIN_NIVEL = 1_000_000                     # nivel de quien no manda sobre nadie
+# El refuerzo no tiene modos: solo grupos, con su parte individual y social. Los
+# de Hybrid A* (secuencial, global, prioridades) se traducen en `casos.de_flotas`
+# y solo los sigue viendo como tales la red supervisada.
+MODOS = pol.MODOS_OPT
+MODO_FIJO = MODOS.index("prioridades")    # lo que ve en su lugar la de refuerzo
 
 
 def ang_norm(a):
@@ -38,38 +40,37 @@ def ang_norm(a):
 # --------------------------------------------------------------------------- #
 # Preferencias
 # --------------------------------------------------------------------------- #
-def preferencias(modo, grupo, prioridad, tipo, individual=None,
-                 peso_pref=3.0, base_ind=1.5):
-    """(nivel, peso) de cada vehículo, tensores (E, N).
+def _puesto(clave, vale):
+    """(puesto, cuántos): qué lugar ocupa la clave de cada vehículo entre las
+    distintas de su flota, contando desde 1. Solo cuentan los de 'vale'."""
+    ci, cj = clave[:, :, None], clave[:, None, :]
+    antes = torch.ones(clave.shape[1], clave.shape[1], dtype=torch.bool,
+                       device=clave.device).tril(-1)
+    repetida = ((ci == cj) & vale[:, None, :] & antes).any(-1)
+    unica = vale & ~repetida
+    puesto = 1 + ((cj < ci) & unica[:, None, :]).sum(-1)
+    return puesto, unica.sum(1, keepdim=True)
 
-    'nivel': quien lo tiene MENOR manda del todo sobre quien lo tiene mayor. El
-        de arriba solo mira su tiempo y el de los que están aún más arriba; el
-        de abajo tiene que apartarse.
-    'peso': cuánto importa su tiempo entre los de su mismo nivel.
 
-      · global                    → todos iguales: mínima suma de tiempos.
-      · secuencial, prioridades   → manda el orden (grupo, prioridad), que es lo
-                                    que hacen esos modos en Hybrid A*.
-      · grupos                    → según el 'tipo' de cada grupo: los ABSOLUTOS
-                                    mandan por orden de grupo, los PREFERENTES
-                                    pesan 'peso_pref' y los COMUNES pesan 1.
-                                    Con 'individual', dentro de un grupo también
-                                    cuenta la prioridad de cada uno."""
-    if individual is None:
-        individual = torch.ones_like(modo, dtype=torch.bool)
-    ind = individual[:, None]
-    orden = grupo * 1000 + prioridad
-    es_ord = ((modo == 0) | (modo == 2))[:, None]
-    es_gru = (modo == 3)[:, None]
-    absol = es_gru & (tipo == ABSOLUTO)
-    nivel = torch.full_like(grupo, SIN_NIVEL)
-    nivel = torch.where(es_ord, orden, nivel)
-    nivel = torch.where(absol, torch.where(ind, orden, grupo * 1000), nivel)
-    peso = torch.ones(grupo.shape, device=grupo.device)
-    peso = torch.where(es_gru & (tipo == PREFERENTE), peso * peso_pref, peso)
-    peso = torch.where(es_gru & ~absol & ind,
-                       peso * base_ind ** (1.0 - prioridad.float()), peso)
-    return nivel, peso
+def preferencias(clave, absoluto, hay, alfa=None):
+    """La parte INDIVIDUAL de cada vehículo, de 0 a 1 (E, N); el resto es social.
+
+    'clave' dice de qué grupo es cada uno; cuanto más baja, más preferente. Por
+    defecto se reparte por igual según el puesto del grupo:
+
+      · no absolutos, puesto k de G   → (G − k) / G: el último es todo social;
+      · absolutos, puesto m de M      → 1 − m / (2M): lo social no pasa de la
+                                        mitad y solo mira a otros absolutos.
+
+    El 'alfa' de entrada cambia a mano el de quien no lo tenga en NaN."""
+    absoluto = absoluto & hay
+    k, G = _puesto(clave, hay & ~absoluto)
+    m, M = _puesto(clave, absoluto)
+    a = torch.where(absoluto, 1.0 - m / (2.0 * M.clamp_min(1)),
+                    (G - k) / G.clamp_min(1).to(torch.float32))
+    if alfa is not None:
+        a = torch.where(torch.isnan(alfa), a, alfa.to(a.dtype))
+    return torch.where(hay, a, torch.zeros_like(a))
 
 
 # --------------------------------------------------------------------------- #
@@ -79,9 +80,10 @@ def preferencias(modo, grupo, prioridad, tipo, individual=None,
 class Premios:
     """Todo se mide en la misma moneda: el castigo de un segundo de espera.
 
-    Cada segundo cuesta 'tiempo', repartido entre lo que tarda uno mismo y lo
-    que tardan los demás según las preferencias. No existe un castigo por «no
-    llegar»: quien no llega sigue pagando segundos.
+    Cada segundo cuesta 'tiempo', repartido entre una parte INDIVIDUAL (lo que
+    tarda uno mismo) y una SOCIAL (lo que tardan los demás); ver
+    `importancias`. No existe un castigo por «no llegar»: quien no llega sigue
+    pagando segundos.
 
     CHOCAR tiene que salir siempre peor que esperar para siempre; si no, a la
     red le compensaría estrellarse para dejar de pagar. Con el descuento
@@ -95,29 +97,32 @@ class Premios:
     cerca: float = 0.2           # por quedar centrado en la meta
     orientado: float = 0.2       # por quedar con el ángulo pedido
     acercarse: float = 0.02      # por metro que se acerca, rodeando los muros
-    otros: float = 0.3           # cuánto cuenta el tiempo de los de su nivel
-    superiores: float = 1.0      # cuánto cuenta el de los que mandan sobre él
 
     @property
     def castigo(self):
         return self.choque * self.tiempo / -math.log(self.gamma)
 
 
-def importancias(hay, nivel, peso, premios):
-    """(E, N, N): cuánto le importa al vehículo i el tiempo del vehículo j. Cada
-    fila suma 1, así que un segundo cuesta lo mismo a todos y lo que cambia es
-    de quién es ese tiempo. A quien está por debajo no se le hace caso."""
-    ni, nj = nivel[:, :, None], nivel[:, None, :]
-    yo = torch.eye(hay.shape[1], dtype=torch.bool, device=hay.device)[None]
-    par = hay[:, :, None] & hay[:, None, :] & ~yo
-    igual, sup = par & (nj == ni), par & (nj < ni)
-    pj = peso[:, None, :]
+def importancias(hay, alfa, absoluto):
+    """Dos matrices (E, N, N) con cuánto le importa al vehículo i el tiempo del
+    vehículo j: mientras va de camino y una vez que ha llegado.
 
-    def media(m, k):
-        return k * pj * m / m.sum(-1, keepdim=True).clamp_min(1)
-    A = (peso[:, :, None] * yo + media(igual, premios.otros)
-         + media(sup, premios.superiores))
-    return A / A.sum(-1, keepdim=True)
+        coste por segundo = alfa · (yo sin llegar) + (1 − alfa) · S
+
+    S, de 0 a 1, es la parte de la flota que sigue sin llegar. En ella cada
+    absoluto pesa tanto como la flota entera, y los absolutos solo cuentan a los
+    absolutos. Al llegar, alfa = 0 y S cuenta a todos."""
+    n = hay.sum(1, keepdim=True).to(alfa.dtype)
+    p = torch.where(absoluto, n, torch.ones_like(alfa)) * hay
+    todos = p[:, None, :] * hay[:, :, None]
+    suyos = torch.where(absoluto[:, :, None], todos * absoluto[:, None, :],
+                        todos)
+
+    def reparte(w):
+        return w / w.sum(-1, keepdim=True).clamp_min(1e-9)
+    yo = torch.diag_embed(hay.to(alfa.dtype))
+    a = alfa[:, :, None]
+    return a * yo + (1.0 - a) * reparte(suyos), reparte(todos)
 
 
 # --------------------------------------------------------------------------- #
@@ -131,8 +136,9 @@ class Vista:
     horizonte: int = 20          # pasos de DT del filtro de vecinos
     h_pasado: int = 1
     n_rayos: int = 18
-    preferencias: bool = True    # quién manda sobre quién y cuánto pesa
+    preferencias: bool = True    # parte individual y absolutos, suyos y ajenos
     guia: bool = False           # distancia y dirección del camino a la meta
+    moverse: bool = False        # tras llegar y parar un rato, puede apartarse
 
     def columnas(self):
         """Nombre de cada columna. Sirve para trasplantar los pesos de una red
@@ -147,17 +153,19 @@ class Vista:
         c += ["ctx%d" % i for i in range(pol.DIM_CTX)]
         c += ["rayo%d_%d" % (self.n_rayos, i) for i in range(self.n_rayos)]
         if self.preferencias:
-            c += ["yo%d" % i for i in range(2)]
+            c += ["yo%d" % i for i in range(3)]
             c += ["pref%d_%d" % (j, k) for j in range(self.n_vecinos)
                   for k in range(3)]
         if self.guia:
             c += ["guia%d" % i for i in range(3)]
+        if self.moverse:
+            c += ["llegado"] + ["parado%d" % j for j in range(self.n_vecinos)]
         return c
 
 
 PARAMS = ("largo", "ancho", "v_max", "a_max", "giro_max", "meta_x", "meta_y",
           "meta_th")
-ENTEROS = ("grupo", "prioridad", "nivel")
+ENTEROS = ("grupo", "prioridad", "clave")
 
 
 class Simulador:
@@ -165,19 +173,23 @@ class Simulador:
     (ver `casos.py`); cada flota toma uno al reiniciarse."""
 
     def __init__(self, mapa, casos, n_flotas, vista, premios=None,
-                 entrenando=True, cada_choque=1, t_max=90.0):
+                 entrenando=True, cada_choque=1, t_max=90.0, moverse=None):
         self.mapa, self.casos, self.vista = mapa, casos, vista
         self.premios = premios or Premios()
         self.entrenando = entrenando
         self.cada_choque = cada_choque
         self.t_max = t_max
+        # Se puede prohibir a una red que sabe hacerlo, para compararla con
+        # Hybrid A* en igualdad de condiciones.
+        self.moverse = vista.moverse if moverse is None else moverse
         self.E, self.N = n_flotas, casos["hay"].shape[1]
         E, N, d, f = self.E, self.N, mapa.device, mapa.dtype
         Z = lambda *s, t=f: torch.zeros(*s, dtype=t, device=d)  # noqa: E731
         self.est = Z(E, N, 4)
         self.par = {k: Z(E, N) for k in PARAMS}
         self.par.update({k: Z(E, N, t=torch.long) for k in ENTEROS})
-        self.par["peso"] = Z(E, N)
+        self.par["alfa"] = Z(E, N)
+        self.par["absoluto"] = Z(E, N, t=torch.bool)
         self.modo = Z(E, t=torch.long)
         self.hay = Z(E, N, t=torch.bool)
         self.llegado = Z(E, N, t=torch.bool)
@@ -188,7 +200,9 @@ class Simulador:
         self.pasado = Z(E, N, max(1, vista.h_pasado), 2)
         self.paso_n = Z(E, t=torch.long)
         self.caso = Z(E, t=torch.long)
-        self.A = Z(E, N, N)
+        self.A, self.A_llegado = Z(E, N, N), Z(E, N, N)
+        self.parada = Z(E, N)
+        self.pose_llegada = Z(E, N, 3)
         self.ruta = Z(E, N)
 
     # ------------------------------------------------------------- reinicio
@@ -198,9 +212,9 @@ class Simulador:
         f = self.mapa.dtype
         for i, k in enumerate(("x", "y", "th", "v")):
             self.est[flotas, :, i] = c[k][casos].to(f)
-        for k in PARAMS + ("peso",):
+        for k in PARAMS + ("alfa",):
             self.par[k][flotas] = c[k][casos].to(f)
-        for k in ENTEROS:
+        for k in ENTEROS + ("absoluto",):
             self.par[k][flotas] = c[k][casos]
         self.modo[flotas] = c["modo"][casos]
         self.hay[flotas] = c["hay"][casos]
@@ -208,9 +222,10 @@ class Simulador:
         for t in (self.llegado, self.chocado, self.choques_mapa,
                   self.pasos_choque, self.t_llegada, self.pasado, self.paso_n):
             t[flotas] = 0
-        self.A[flotas] = importancias(
-            self.hay[flotas], self.par["nivel"][flotas],
-            self.par["peso"][flotas], self.premios).to(f)
+        self.parada[flotas] = c["parada"][casos].to(f)
+        A, B = importancias(self.hay[flotas], self.par["alfa"][flotas],
+                            self.par["absoluto"][flotas])
+        self.A[flotas], self.A_llegado[flotas] = A.to(f), B.to(f)
         self.ruta[flotas] = self._dist_ruta()[flotas]
 
     def _dist_ruta(self):
@@ -223,8 +238,32 @@ class Simulador:
         return self.hay & ~self.chocado if self.entrenando else self.hay
 
     @property
-    def conduce(self):
+    def circula(self):
+        """Los que aún van hacia su meta."""
         return self.presente & ~self.llegado
+
+    @property
+    def parado(self):
+        """Han llegado y no pueden moverse: se bajan los pasajeros."""
+        if not self.moverse:
+            return self.llegado
+        return self.llegado & (self.paso_n[:, None] * DT
+                               < self.t_llegada + self.parada)
+
+    @property
+    def conduce(self):
+        """Los que deciden: los que circulan y, mientras quede alguno en su
+        flota, los que ya han terminado su parada."""
+        circula = self.circula
+        if not self.moverse:
+            return circula
+        return (self.presente & ~self.parado
+                & circula.any(1, keepdim=True))
+
+    @property
+    def importa(self):
+        """(E, N, N): a quién mira cada uno ahora mismo."""
+        return torch.where(self.llegado[..., None], self.A_llegado, self.A)
 
     # ----------------------------------------------------------- lo que ven
     def ver(self):
@@ -270,9 +309,13 @@ class Simulador:
         hy = 0.5 * sl * so + 0.5 * sa * co
         cc, ss = c[..., None], s[..., None]
         dt = ang_norm(sth - th[..., None])
-        dg = de(p["grupo"]) - p["grupo"][..., None]
-        dp = de(p["prioridad"]) - p["prioridad"][..., None]
-        pref = -torch.where(dg != 0, torch.sign(dg), torch.sign(dp)).to(x.dtype)
+        if v.preferencias:
+            pref = -torch.sign(de(p["clave"]) - p["clave"][..., None])
+        else:
+            dg = de(p["grupo"]) - p["grupo"][..., None]
+            dp = de(p["prioridad"]) - p["prioridad"][..., None]
+            pref = -torch.where(dg != 0, torch.sign(dg), torch.sign(dp))
+        pref = pref.to(x.dtype)
         a, b = sdx + hx, sdy + hy
         e, g = sdx - hx, sdy - hy
         vec = torch.stack([a * cc + b * ss, -a * ss + b * cc,
@@ -287,29 +330,31 @@ class Simulador:
 
         n = self.hay.sum(1).clamp_min(1).to(x.dtype)
         ctx = torch.zeros(self.E, pol.DIM_CTX, dtype=x.dtype, device=x.device)
-        # El modo «grupos» no existía: se presenta como «prioridades», que es lo
-        # más parecido que conoce la red supervisada.
-        ctx[torch.arange(self.E), self.modo.clamp_max(2)] = 1.0
+        ctx[torch.arange(self.E),
+            MODO_FIJO if v.preferencias else self.modo] = 1.0
         ctx[:, -1] = 1.0 - 1.0 / n
         partes.append(ctx[:, None].expand(-1, self.N, -1))
         if v.n_rayos:
             partes.append(self.mapa.leer_rayos(x, y, th, v.n_rayos).to(x.dtype))
 
         if v.preferencias:
-            ni, nj = p["nivel"], de(p["nivel"])
-            hay_sup = ((p["nivel"][:, None, :] < ni[..., None])
-                       & pres[:, None, :]).any(-1)
-            partes.append(torch.stack([hay_sup.to(x.dtype),
-                                       torch.log(p["peso"])], -1))
-            pr = torch.stack([
-                torch.sign(ni[..., None] - nj).to(x.dtype),
-                torch.tanh(torch.log(de(p["peso"]) / p["peso"][..., None])),
-                de(self.llegado).to(x.dtype)], -1) * esta[..., None]
+            alfa, ab = p["alfa"], p["absoluto"]
+            # ¿Queda algún absoluto de camino, aunque no se le vea?
+            urge = (ab & self.circula).any(1, keepdim=True).expand_as(ab)
+            partes.append(torch.stack([alfa, ab.to(x.dtype),
+                                       urge.to(x.dtype)], -1))
+            pr = torch.stack([de(alfa), de(ab).to(x.dtype),
+                              de(self.llegado).to(x.dtype)], -1) * esta[..., None]
             if falta:
                 pr = torch.nn.functional.pad(pr, (0, 0, 0, falta))
             partes.append(pr.flatten(2))
         if v.guia:
             partes.append(self._guia(x, y, c, s))
+        if v.moverse:
+            par = de(self.parado).to(x.dtype) * esta
+            if falta:
+                par = torch.nn.functional.pad(par, (0, falta))
+            partes += [self.llegado[..., None].to(x.dtype), par]
         return torch.cat(partes, -1).float()
 
     def _guia(self, x, y, c, s, paso=0.6):
@@ -368,7 +413,7 @@ class Simulador:
         self.pasado = torch.where(activo[..., None, None], hist, self.pasado)
 
         d = torch.hypot(est[..., 0] - p["meta_x"], est[..., 1] - p["meta_y"])
-        recien = (activo & (d < pol.DIST_LLEGADA)
+        recien = (activo & ~self.llegado & (d < pol.DIST_LLEGADA)
                   & (est[..., 3].abs() < pol.V_LLEGADA))
         est[..., 3] = torch.where(recien, torch.zeros_like(d), est[..., 3])
 
@@ -395,6 +440,8 @@ class Simulador:
         self.paso_n = pasos + 1
         self.t_llegada = torch.where(recien, self.paso_n[:, None] * DT,
                                      self.t_llegada).to(est.dtype)
+        self.pose_llegada = torch.where(recien[..., None], est[..., :3],
+                                        self.pose_llegada)
         r = (self._recompensa(activo, golpe, recien, d)
              if self.entrenando else None)
         self.llegado |= recien
@@ -407,10 +454,11 @@ class Simulador:
         # Quien ha chocado sigue contando como «no ha llegado» para los demás:
         # a nadie le conviene que otro se estrelle.
         espera = (self.hay & ~self.llegado & ~recien).to(d.dtype)
-        r = -pr.tiempo * DT * torch.einsum("eij,ej->ei", self.A, espera)
+        r = -pr.tiempo * DT * torch.einsum("eij,ej->ei", self.importa,
+                                              espera)
         # Alejarse resta lo mismo, así que dar vueltas no da puntos.
         ruta = self._dist_ruta()
-        r = r + pr.acercarse * (self.ruta - ruta) * activo
+        r = r + pr.acercarse * (self.ruta - ruta) * (activo & ~self.llegado)
         self.ruta = torch.where(activo, ruta, self.ruta)
         mth = self.par["meta_th"]
         libre = torch.isnan(mth)
@@ -426,5 +474,5 @@ class Simulador:
     # ------------------------------------------------------------- terminadas
     def acabadas(self):
         """(E,) sin nadie circulando, y (E,) cortadas por tiempo."""
-        fin = ~self.conduce.any(1)
+        fin = ~self.circula.any(1)
         return fin, ~fin & (self.paso_n * DT >= self.t_max)

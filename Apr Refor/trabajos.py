@@ -29,6 +29,7 @@ PY = os.path.join(base.PROYECTO, ".venv", "Scripts", "python.exe")
 REGISTROS = os.path.join(base.DATOS, "registros")
 OCULTO = subprocess.CREATE_NO_WINDOW
 PRUEBAS = 60                  # de Optuna
+REFERENCIA_CASOS = 100        # los de referencia.py
 
 
 # --------------------------------------------------------------------------- #
@@ -88,6 +89,11 @@ def avance_grandes():
     return "%d de %d" % (hechos, total)
 
 
+def avance_referencia():
+    return "%d de %d" % (len(glob.glob(os.path.join(
+        base.DATOS, "referencia", "e*.json"))), REFERENCIA_CASOS)
+
+
 class Trabajo:
     def __init__(self, nombre, guion, argumentos, avance,
                  carpeta=AQUI, grafica=True, ps1=None):
@@ -106,6 +112,8 @@ TRABAJOS = [
             avance_optuna),
     Trabajo("Rutas con muchos coches", "grandes.py",
             ["--procesos", "12"], avance_grandes, grafica=False),
+    Trabajo("Hybrid A* en el examen", "referencia.py",
+            ["--procesos", "12"], avance_referencia, grafica=False),
 ]
 
 

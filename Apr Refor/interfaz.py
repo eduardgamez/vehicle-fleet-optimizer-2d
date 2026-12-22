@@ -40,9 +40,7 @@ _spec.loader.exec_module(NUBE)
 import evaluar_rl  # noqa: E402
 import red  # noqa: E402
 import trabajos  # noqa: E402
-from entrenar import _puntuar_vehiculo  # noqa: E402
 from mapa import Mapa  # noqa: E402
-from simulador import ABSOLUTO, PREFERENTE  # noqa: E402
 
 # Colores de sobra para flotas grandes (la interfaz limita la flota al número de
 # colores). Se amplía la lista compartida, no una copia.
@@ -58,8 +56,7 @@ NUBE.GUI_LOCAL.guardar_dataset_supervisado = lambda *a, **k: 0
 
 MODOS = (("Mínima suma de tiempos", "global"),
          ("Por prioridades", "prioridades"),
-         ("Orden estricto", "secuencial"),
-         ("Por tipos de grupo", "grupos"))
+         ("Orden estricto", "secuencial"))
 HYBRID = "hybrid"                 # identificador de Hybrid A* en la lista
 MEJORES = 3                       # modelos de cada tipo que se quedan en la lista
 RED_FASE12 = "2247d404"           # la arquitectura que llevan casi todos
@@ -269,9 +266,12 @@ class App(NUBE.App):
         self.e_num.pack(side="left", padx=(6, 16))
         self.e_num.bind("<Return>",
                         lambda _e: self._pedir(self.otro_escenario))
-        ttk.Label(f, text="Preferencia").pack(side="left")
+        # Hybrid A* y las supervisadas tienen modos; las de refuerzo, grupos.
+        self.f_modo = ttk.Frame(f)
+        self.f_modo.pack(side="left")
+        ttk.Label(self.f_modo, text="Preferencia").pack(side="left")
         self.opt = tk.StringVar(value="global")
-        self.c_opt = ttk.Combobox(f, state="readonly", width=24,
+        self.c_opt = ttk.Combobox(self.f_modo, state="readonly", width=24,
                                   values=[n for n, _ in MODOS])
         self.c_opt.pack(side="left", padx=6)
         self.c_opt.bind("<<ComboboxSelected>>", lambda _e: self.opt.set(
@@ -283,21 +283,17 @@ class App(NUBE.App):
             ttk.Button(f, text=txt, command=orden).pack(side="right",
                                                         padx=(6, 0))
 
-        # Solo se ven con la preferencia «Por tipos de grupo».
         self.f_grupos = g = ttk.Frame(der)
         g.grid(sticky="ew", pady=(6, 0))
 
-        def campo(txt, val):
+        def campo(txt, val, ancho=6):
             ttk.Label(g, text=txt).pack(side="left")
-            e = ttk.Entry(g, width=6)
+            e = ttk.Entry(g, width=ancho)
             e.insert(0, val)
             e.pack(side="left", padx=(6, 16))
             return e
         self.e_abs = campo("Grupos absolutos (ambulancias…)", "1")
-        self.e_pre = campo("Grupos preferentes", "2")
-        self.individual = tk.BooleanVar(value=True)
-        ttk.Checkbutton(g, text="Prioridad individual dentro del grupo",
-                        variable=self.individual).pack(side="left")
+        self.e_alfa = campo("Parte individual, opcional (2=0.7 3=0.2)", "", 14)
 
         self.texto = tk.Text(der, height=6, width=1, wrap="none", undo=True,
                              font=("Consolas", 9), relief="flat", padx=6,
@@ -315,6 +311,7 @@ class App(NUBE.App):
         self._calidad_cambia()
         self.opt.trace_add("write", self._modo_cambiado)
         self._modo_cambiado()
+        self._mostrar_preferencias()
 
     def _adaptar_interfaz_ia(self):
         pass
@@ -327,10 +324,17 @@ class App(NUBE.App):
 
     def _modo_cambiado(self, *_):
         self.c_opt.current([v for _, v in MODOS].index(self.opt.get()))
-        if self.opt.get() == "grupos":
+
+    def _es_refuerzo(self):
+        return bool(self._visto) and self._visto.startswith(base.MODELOS)
+
+    def _mostrar_preferencias(self):
+        if self._es_refuerzo():
+            self.f_modo.pack_forget()
             self.f_grupos.grid()
         else:
             self.f_grupos.grid_remove()
+            self.f_modo.pack(side="left", after=self.e_num)
 
     def _aviso(self, titulo="", mensaje="", **_):
         t = "%s: %s" % (titulo, " ".join(str(mensaje).split()))
@@ -371,6 +375,7 @@ class App(NUBE.App):
         self.motor.set("clasico" if sel[0] == HYBRID else "ia")
         if sel[0] != HYBRID:
             self.modelo_pt = sel[0]
+        self._mostrar_preferencias()
         self._seguro(self.otro_escenario)()
 
     def _mirar(self):
@@ -483,19 +488,10 @@ class App(NUBE.App):
                 self.root.after(1, lambda: self._pedir(orden))
 
     # ------------------------------------------------------------- conducir
-    def _tipos(self):
-        t = {g: PREFERENTE for g in numeros(self.e_pre.get())}
-        t.update({g: ABSOLUTO for g in numeros(self.e_abs.get())})
-        return t
-
-    def _planificar_flota(self, *a, **k):
-        real = self.opt.get()
-        if real == "grupos":
-            self.opt.set("prioridades")
-        try:
-            return super()._planificar_flota(*a, **k)
-        finally:
-            self.opt.set(real)
+    def _alfas(self):
+        """{grupo: parte individual} de lo escrito como «2=0.7 3=0,2»."""
+        return {int(g): min(1.0, float(a.replace(",", "."))) for g, a in
+                re.findall(r"(\d+)\s*=\s*(\d+(?:[.,]\d+)?)", self.e_alfa.get())}
 
     def _aplicar_resultado(self, *a, **k):
         if self._cancelar:
@@ -512,10 +508,11 @@ class App(NUBE.App):
             self.root.update()
             actor = self._cargar_actor()
             ini = time.perf_counter()
-            evaluar_rl.conducir(actor, [self.vehiculos], [self.opt.get()],
+            evaluar_rl.conducir(actor, [self.vehiculos],
+                                [None if self._es_refuerzo() else self.opt.get()],
                                 self._mapa_rl, t_max=120.0, guardar=True,
-                                tipos=self._tipos(),
-                                individual=self.individual.get(), cada_choque=1)
+                                absolutos=numeros(self.e_abs.get()),
+                                alfas=self._alfas(), cada_choque=1)
             seg = time.perf_counter() - ini
         except Exception as e:                           # noqa: BLE001
             messagebox.showerror("Error al conducir",
@@ -533,7 +530,7 @@ class App(NUBE.App):
             "Llegan %d de %d · chocan %d · nota %.2f · última llegada %.1f s · "
             "calculado en %.1f s" % (
                 len(lleg), len(vs), sum(v.choque for v in vs),
-                sum(_puntuar_vehiculo(v) for v in vs) / len(vs),
+                sum(evaluar_rl.puntuar(v) for v in vs) / len(vs),
                 max((v.t_llegada for v in lleg), default=0.0), seg))
         self._dibujar_estatico()
         self.frame = 0

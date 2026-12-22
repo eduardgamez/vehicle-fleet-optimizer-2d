@@ -712,16 +712,34 @@ distancia y la dirección del camino hasta la meta, calculadas sobre el mapa.
 | Llega | Premio, mayor cuanto más centrado y, después, mejor orientado |
 | Se acerca a la meta | Premio ligero por metro, medido rodeando los muros. Alejarse lo resta |
 
-El tiempo que se castiga es el propio y el de los demás, según las preferencias:
+El tiempo que se castiga tiene una parte **individual** y una **social**. Cada segundo,
+el vehículo pierde en proporción a:
 
-| Modo | De quién es el tiempo que importa |
-| --- | --- |
-| Global | De todos por igual: mínima suma |
-| Secuencial y prioridades | Del que va antes en el orden |
-| Grupos absolutos (ambulancias, luego policía) | Solo el propio y el de quien esté por encima; los demás se apartan |
-| Grupos preferentes | Como los comunes, pero su tiempo pesa más |
+> α · (1 si aún no ha llegado, 0 si ya ha llegado) + (1 − α) · S
 
-Dentro de un grupo puede haber preferencias individuales o contar solo la suma.
+**S**, de 0 a 1, es la parte de la flota que sigue sin llegar. **α** es lo individual que es
+el vehículo y depende de su grupo:
+
+| Grupo | α predeterminado | S cuenta a |
+| --- | --- | --- |
+| No absoluto, puesto k de G | (G − k) / G | Toda la flota |
+| Absoluto (ambulancias, policía), puesto m de M | 1 − m / (2M) | Solo los absolutos |
+| Cualquiera que ya ha llegado | 0 | Toda la flota |
+
+El último grupo es siempre del todo social: solo le importa el total. En S, cada
+absoluto pesa tanto como la flota entera, y por eso los demás se apartan. El reparto se
+puede cambiar a mano; no se busca con Optuna porque define qué es un buen resultado. En
+el 70 % de las flotas de entrenamiento se sortea, para que la red sirva para cualquiera.
+
+Aquí no hay modos de preferencia: todo se expresa con grupos. Los de Hybrid A* solo se
+usan al comparar, traducidos así: global es una flota de un único grupo; secuencial y
+prioridades, los grupos del escenario. La comparación es por grupos: el refuerzo no
+tiene prioridades individuales dentro de cada uno.
+
+Al llegar, el vehículo se queda parado mientras se bajan los pasajeros, unos 10 s de
+media con mucha variación (desviación de 6 s). Después puede
+apartarse si estorba y no tiene que volver. Hybrid A* no permite esto, así que para
+compararlos la red se examina también sin moverse tras llegar.
 
 ## Experimentos
 
@@ -731,6 +749,9 @@ Dentro de un grupo puede haber preferencias individuales o contar solo la suma.
    dropout, recompensa y, desde cero, también el tamaño de la red.
 3. **Generalización** (`evaluar_rl.py --grandes`): flotas de 10 a 30 vehículos
    comparadas con Hybrid A* en los mismos escenarios (`grandes.py`).
+4. **Comparación por grupos** (`evaluar_rl.py`): cuántos llegan y cuánto tardan en cada
+   grupo y en toda la flota, contra Hybrid A* en 100 escenarios de examen
+   (`referencia.py`).
 
 La práctica se mide en horas de vehículo conducidas, no en ajustes, para que la
 comparación sea justa entre redes que deciden con distinta frecuencia.

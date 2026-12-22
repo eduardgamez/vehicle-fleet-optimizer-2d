@@ -61,6 +61,7 @@ class Config:
     h_pasado: int = 1
     n_rayos: int = 18
     guia: bool = True
+    moverse: bool = True
     ejecuta: int = 10             # pasos de 0,1 s entre decisiones
 
     # Red (con partida=dart manda la de la red supervisada)
@@ -101,20 +102,17 @@ class Config:
     cerca: float = 0.2
     orientado: float = 0.2
     acercarse: float = 0.02
-    otros: float = 0.3
-    superiores: float = 1.0
-    peso_pref: float = 3.0
 
     def premios(self, avance=0.0):
         f = min(1.0, 2.0 * avance)
         return Premios(self.tiempo, self.gamma,
                        self.choque_ini + f * (self.choque - self.choque_ini),
                        self.llegar, self.cerca, self.orientado,
-                       self.acercarse, self.otros, self.superiores)
+                       self.acercarse)
 
     def vista(self):
         return Vista(self.n_vecinos, self.horizonte, self.h_pasado,
-                     self.n_rayos, True, self.guia)
+                     self.n_rayos, True, self.guia, self.moverse)
 
 
 EXTRA_CRITICO = 6
@@ -123,7 +121,7 @@ EXTRA_CRITICO = 6
 def ver_critico(sim, obs):
     """Lo que ve el actor más el estado de la flota que le importa."""
     esp = (sim.hay & ~sim.llegado).float()
-    A = sim.A.float()
+    A = sim.importa.float()
     cho = (sim.hay & sim.chocado).float()
 
     def suma(x):
@@ -132,7 +130,7 @@ def ver_critico(sim, obs):
     extra = torch.stack([
         sim.ruta.float() / 20.0, sim.llegado.float(), suma(esp), suma(cho),
         suma(esp * sim.ruta.float() / 20.0),
-        (sim.conduce.sum(1, keepdim=True) / n).expand_as(esp)], -1)
+        (sim.circula.sum(1, keepdim=True) / n).expand_as(esp)], -1)
     return torch.cat([obs, extra], -1)
 
 
@@ -180,8 +178,7 @@ class Entrenador:
     # ----------------------------------------------------------- escenarios
     def _nuevos_casos(self):
         self.casos = casos.sortear(self.mapa, 4 * self.cfg.flotas,
-                                   self.cfg.n_max, gen=self.gen,
-                                   peso_pref=self.cfg.peso_pref)
+                                   self.cfg.n_max, gen=self.gen)
         if hasattr(self, "sim"):
             self.sim.casos = self.casos
 
@@ -238,12 +235,13 @@ class Entrenador:
                 pr = sim.premios
                 falta = (sim.hay & ~sim.llegado).float()
                 siempre = (-pr.tiempo / -math.log(pr.gamma)
-                           * torch.einsum("eij,ej->ei", sim.A.float(), falta))
+                           * torch.einsum("eij,ej->ei",
+                                          sim.importa.float(), falta))
                 v = torch.where(corte[:, None], self._valor(sim.ver()), siempre)
                 tras[t] = v * acaba[:, None] * sim.presente
                 idx = torch.nonzero(acaba).flatten()
                 cuenta["fin"] += int(sim.hay[idx].sum())
-                cuenta["cortados"] += int((sim.conduce[idx]).sum())
+                cuenta["cortados"] += int((sim.circula[idx]).sum())
                 sim.reiniciar(idx, self._sortea(len(idx)))
             obs = sim.ver()
             val[t + 1] = self._valor(obs)

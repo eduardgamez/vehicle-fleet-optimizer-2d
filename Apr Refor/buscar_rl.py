@@ -51,11 +51,11 @@ def proponer(t, partida, horas):
         segundos=t.suggest_categorical("segundos", [5.0, 10.0, 20.0]),
         dropout=t.suggest_categorical("dropout", [0.0, 0.05, 0.1]),
         weight_decay=t.suggest_categorical("weight_decay", [0.0, 1e-4, 1e-2]),
-        # Recompensa. No se busca cuánto cuesta el tiempo: es la unidad.
+        # Recompensa. No se busca cuánto cuesta el tiempo, que es la unidad, ni
+        # el reparto individual/social, que define qué es un buen resultado.
         gamma=t.suggest_float("gamma", 0.93, 0.99),
         choque=t.suggest_float("choque", 1.2, 8.0, log=True),
         acercarse=t.suggest_float("acercarse", 0.005, 0.1, log=True),
-        otros=t.suggest_float("otros", 0.0, 1.0),
     )
     if partida == "cero":
         c.update(
@@ -104,8 +104,7 @@ def main():
             {k: getattr(d, k) for k in (
                 "ejecuta", "n_vecinos", "horizonte", "h_pasado", "guia", "lr",
                 "kl_obj", "repasos", "lote", "lam", "segundos", "dropout",
-                "weight_decay", "gamma", "choque", "acercarse",
-                "otros") + (
+                "weight_decay", "gamma", "choque", "acercarse") + (
                     red.ARQ + ("n_rayos",) if args.partida == "cero" else ())},
             entropia=1e-5, ruido=0.1 if args.partida == "dart" else 0.5))
     torch.backends.cuda.matmul.allow_tf32 = True

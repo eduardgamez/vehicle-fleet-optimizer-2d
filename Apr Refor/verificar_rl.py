@@ -32,8 +32,8 @@ import red
 import vectorizado as vec
 from entrenar_rl import modelo_supervisado
 from mapa import Mapa
-from simulador import (ABSOLUTO, PREFERENTE, Premios, Simulador, Vista,
-                       importancias, preferencias)
+from simulador import (Premios, Simulador, Vista, importancias,
+                       preferencias)
 
 FALLOS = []
 
@@ -158,22 +158,47 @@ def comparar_sorteo(P=300):
 def comprobar_preferencias():
     print("[4] preferencias y recompensa")
     # Ambulancia (grupo 1), policía (2), preferente (3) y dos comunes (4).
-    grupo = torch.tensor([[1, 2, 3, 4, 4]])
-    prio = torch.ones_like(grupo)
-    tipo = torch.tensor([[ABSOLUTO, ABSOLUTO, PREFERENTE, 0, 0]])
-    hay = torch.ones_like(grupo, dtype=torch.bool)
-    nivel, peso = preferencias(torch.tensor([3]), grupo, prio, tipo)
+    grupo = torch.tensor([[1, 2, 3, 4, 4, 9]])
+    prio = torch.tensor([[1, 1, 1, 1, 2, 1]])
+    ab = grupo <= 2
+    hay = grupo < 9                                     # la última, vacía
+    nan = float("nan")
+
+    def caso(clave=grupo, absol=ab, **k):
+        a = preferencias(clave, absol, hay, **k)
+        return a[0], *(m[0] for m in importancias(hay, a, absol & hay))
+
+    def igual(nombre, a, b):
+        comprobar(nombre, float((a - torch.tensor(b)).abs().max()), 1e-6)
     pr = Premios()
-    A = importancias(hay, nivel, peso, pr)[0]
-    comprobar("las filas suman 1", float((A.sum(1) - 1).abs().max()), 1e-6)
-    comprobar("la ambulancia solo mira por ella", float(A[0, 1:].sum()), 0)
-    comprobar("la policía ignora a los de abajo", float(A[1, 2:].sum()), 0)
-    comprobar("a la policía sí le importa la ambulancia", float(A[1, 0] <= 0), 0)
-    comprobar("al común le importa más el preferente que otro común",
-              float(A[3, 2] <= A[3, 4]), 0)
-    nivel, peso = preferencias(torch.tensor([1]), grupo, prio, tipo)
-    A = importancias(hay, nivel, peso, pr)[0]
-    comprobar("modo global: todos iguales", float((A - A.T).abs().max()), 1e-6)
+    orden = grupo * 1000 + prio
+    a, A, B = caso()
+    igual("reparto con 2 absolutos y 2 no absolutos", a,
+          [0.75, 0.5, 0.5, 0, 0, 0])
+    igual("de camino, las filas suman 1", A.sum(1), [1, 1, 1, 1, 1, 0.0])
+    comprobar("los absolutos solo miran a absolutos", float(A[:2, 2:].sum()), 0)
+    igual("el común reparte 5, 5, 1, 1, 1", 13 * A[3], [5, 5, 1, 1, 1, 0.0])
+    igual("al llegar, todos miran como un común", B[:5], A[3].tolist())
+    igual("sin absolutos, 3 grupos", caso(absol=ab & False)[0],
+          [0.75, 0.5, 0.25, 0, 0, 0])
+    igual("con prioridad individual", caso(orden)[0], [0.75, 0.5, 2 / 3, 1 / 3, 0, 0])
+    igual("reparto puesto a mano", caso(alfa=torch.tensor(
+        [[nan, nan, 0.9, 0.1, 0.1, nan]]))[0], [0.75, 0.5, 0.9, 0.1, 0.1, 0])
+    a, A, _ = caso(grupo * 0, ab & False)
+    igual("un solo grupo: solo cuenta el total", A[:5], [0.2] * 5 + [0.0])
+    igual("un grupo por puesto", caso(orden, ab & False)[0], [0.8, 0.6, 0.4, 0.2, 0, 0])
+    # Llegar tiene que aliviar siempre, sean quienes sean los que falten.
+    peor = 9.0
+    for clave in (grupo, orden):
+        _, A, B = caso(clave)
+        for i in range(5):
+            for f in range(32):
+                w = torch.tensor([float(f >> j & 1) for j in range(5)] + [0.0])
+                w[i] = 1.0
+                antes = float(A[i] @ w)
+                w[i] = 0.0
+                peor = min(peor, antes - float(B[i] @ w))
+    comprobar("llegar no alivia en algún caso", float(peor <= 1e-6), 0)
     # Chocar siempre peor que esperar para siempre.
     espera = sum(pr.tiempo * pol.DT * pr.gamma ** (pol.DT * t)
                  for t in range(200000))
@@ -197,6 +222,38 @@ def comprobar_preferencias():
     r = sim.paso(torch.zeros(1, 2, 2))
     comprobar("llegar premia", float(r[0, 0] <= pr.llegar), 0)
     comprobar("al llegar deja de conducir", int(sim.conduce[0, 0]), 0)
+    comprobar_moverse(mapa, c)
+
+
+def comprobar_moverse(mapa, c):
+    """Uno llega, espera su parada y después puede apartarse, sin más premios."""
+    c = dict(c, parada=torch.full_like(c["parada"], 3.0))
+    sim = Simulador(mapa, c, 1, Vista(moverse=True))
+    cero = torch.zeros(1, dtype=torch.long)
+    sim.reiniciar(cero, cero)
+    sim.est[0, 0, 0], sim.est[0, 0, 1] = c["meta_x"][0, 0], c["meta_y"][0, 0]
+    quieto = torch.zeros(1, 2, 2)
+    sim.paso(quieto)
+    pose = sim.est[0, 0].clone()
+    empuja = quieto.clone()
+    empuja[0, 0, 0] = 1.0
+    n = 0
+    while not sim.conduce[0, 0] and n < 100:
+        sim.paso(empuja)
+        n += 1
+    comprobar("parado los 3 s de su parada (pasos de más o de menos)",
+              abs(n - 30), 1)
+    comprobar("no se mueve durante la parada",
+              float((sim.est[0, 0] - pose).abs().max()), 0)
+    r = max(float(sim.paso(empuja)[0, 0]) for _ in range(3))
+    comprobar("después se mueve", float(sim.est[0, 0, 3] <= 0), 0)
+    comprobar("no vuelve a cobrar por llegar ni por acercarse", max(0.0, r), 0)
+    comprobar("sigue contando como llegado", int(not sim.llegado[0, 0]), 0)
+    p = casos.paradas(100000, gen=torch.Generator().manual_seed(0))
+    print("      paradas: media %.1f s, desviación %.1f, de %.1f a %.1f"
+          % (p.mean(), p.std(), p.min(), p.max()))
+    sim.llegado[0, 1] = True
+    comprobar("sin nadie de camino, nadie conduce", int(sim.conduce.sum()), 0)
 
 
 def comprobar_trasplante(ruta):
@@ -204,13 +261,15 @@ def comprobar_trasplante(ruta):
     politica = cargar_cpu(ruta)
     mapa = Mapa("cpu")
     c = casos.sortear(mapa, 64, n_max=12, gen=torch.Generator().manual_seed(0))
+    # La supervisada mira siempre grupo y prioridad.
+    c["clave"] = c["grupo"] * 1000 + c["prioridad"]
     todas = torch.arange(64)
     suya = Vista(pol.N_VECINOS, pol.HORIZONTE_VECINO, pol.H_PASADO, pol.N_RAYOS,
                  preferencias=False)
     ref = None
     for nombre, vista in (("igual", suya), ("con más entradas", Vista(
             pol.N_VECINOS + 3, pol.HORIZONTE_VECINO, pol.H_PASADO + 2,
-            pol.N_RAYOS, guia=True))):
+            pol.N_RAYOS, guia=True, moverse=True))):
         sim = Simulador(mapa, c, 64, vista)
         sim.reiniciar(todas, todas)
         gen = torch.Generator().manual_seed(0)
