@@ -229,5 +229,5 @@ mapas/*
 !mapas/mapa_entrenamiento.json
 
 # Datasets de rutas generados localmente (aprendizaje supervisado)
-Apr Superv/rutas/*.csv
-!Apr Superv/rutas/.gitkeep
+# (los que ya están en el repo siguen: verificar.py los usa por defecto)
+Apr Superv local/rutas/**/*.csv

@@ -322,48 +322,267 @@ def _k_hits_dyn(x, y, th, kk, Ld, Wd, rx, roff, rlen, rlw, rrad, R, diag, mdin):
 
 
 @njit(cache=True)
-def _k_expand(x0, y0, th0, v0, k, acc, dl, subpasos, h, L, amax,
-              vmaxc, vrev, veh_len, veh_wid, margin, mdin, diag,
-              worldW, worldH, oc, oax, obb, K, blc, blax, blbb, B,
-              rx, roff, rlen, rlw, rrad, R, feas, osub, ov):
-    """Evalúa TODAS las acciones (accel, delta) de un nodo. Para cada acción integra
-    los 'subpasos' del modelo de bicicleta y valida en cada subpaso los obstáculos
-    fijos, las metas bloqueadas y las reservas dinámicas. Rellena, por acción a:
-    feas[a] = 1/0,  osub[a] = subposes,  ov[a] = velocidad final.
+def _dos_prod(a, b):
+    """a·b como suma exacta (producto redondeado, error)."""
+    p = a * b
+    c = 134217729.0 * a; ah = c - (c - a); al = a - ah
+    c = 134217729.0 * b; bh = c - (c - b); bl = b - bh
+    return p, ((ah * bh - p) + ah * bl + al * bh) + al * bl
 
-    'dl' son los ÁNGULOS de dirección (rad) de cada acción; el ángulo efectivo
-    en cada subpaso se reduce con la rapidez (acoplamiento giro–velocidad)."""
-    A = acc.shape[0]
+
+@njit(cache=True)
+def _k_hypot(a, b):
+    """`math.hypot` de CPython, bit a bit. El de Numba difiere a veces en la
+    última cifra, y con eso bastaría para que dos nodos empatados salieran en
+    otro orden y la ruta no fuera la misma que en Python."""
+    a = abs(a); b = abs(b)
+    m = a if a > b else b
+    if m == 0.0:
+        return 0.0
+    e = 0.0 if m == 0.0 else math.frexp(m)[1]
+    esc = math.ldexp(1.0, -int(e))
+    s = 1.0; f1 = 0.0; f2 = 0.0
+    for x in (a * esc, b * esc):
+        p, r = _dos_prod(x, x)
+        n = s + p; f2 += (s - n) + p; s = n; f1 += r
+    q = math.sqrt(s - 1.0 + (f1 + f2))
+    p, r = _dos_prod(-q, q)
+    n = s + p; f2 += (s - n) + p; s = n; f1 += r
+    q += (s - 1.0 + (f1 + f2)) / (2.0 * q)
+    return q / esc
+
+
+@njit(cache=True)
+def _k_hueco(claves, clave):
+    """Posición de 'clave' en la tabla hash, o la libre donde iría."""
+    m = claves.shape[0] - 1
+    i = ((clave * 0x9E3779B97F4A7C1) >> 17) & m
+    while claves[i] != -1 and claves[i] != clave:
+        i = (i + 1) & m
+    return i
+
+
+@njit(cache=True)
+def _k_agrandar(claves, costes):
+    nc = np.full(claves.shape[0] * 2, -1, np.int64)
+    ng = np.empty(claves.shape[0] * 2)
+    for i in range(claves.shape[0]):
+        if claves[i] != -1:
+            j = _k_hueco(nc, claves[i])
+            nc[j] = claves[i]; ng[j] = costes[i]
+    return nc, ng
+
+
+@njit(cache=True)
+def _k_tramo(x, y, th, v, ac, delta, subpasos, h, L, vmaxc, vrev, out):
+    """Integra una acción desde un estado: subposes en 'out', devuelve v final."""
+    for sp in range(subpasos):
+        v = min(vmaxc, max(-vrev, v + ac * h))
+        # La rapidez limita el VOLANTE (acoplamiento giro–velocidad): a más
+        # velocidad, menos ángulo de dirección efectivo. El coche opera
+        # DENTRO de ese límite; NO se rebaja la velocidad por la curva —la
+        # única frenada es la realista de aproximación a la meta—.
+        av = v if v >= 0.0 else -v
+        dtn = tan(delta * (1.0 - STEER_SPEED_C * (av / vmaxc)))
+        th = th + (1.0 / L) * dtn * (v * h)
+        x = x + cos(th) * v * h
+        y = y + sin(th) * v * h
+        out[sp, 0] = x; out[sp, 1] = y; out[sp, 2] = th
+    return v
+
+
+@njit(cache=True)
+def _k_h_tiempo(x, y, hdist, nx, ny, res, gx, gy, vmaxc):
+    """Lo mismo que `Planificador._h_time`."""
+    fx = x / res; fy = y / res
+    ix = int(fx); iy = int(fy)
+    if 0 <= ix < nx - 1 and 0 <= iy < ny - 1:
+        d00 = hdist[ix, iy]; d10 = hdist[ix + 1, iy]
+        d01 = hdist[ix, iy + 1]; d11 = hdist[ix + 1, iy + 1]
+        if d00 < np.inf and d10 < np.inf and d01 < np.inf and d11 < np.inf:
+            tx = fx - ix; ty = fy - iy
+            d = (d00 * (1 - tx) * (1 - ty) + d10 * tx * (1 - ty)
+                 + d01 * (1 - tx) * ty + d11 * tx * ty)
+            return d / vmaxc
+    ix = int(np.rint(x / res)); iy = int(np.rint(y / res))
+    if 0 <= ix < nx and 0 <= iy < ny and hdist[ix, iy] < np.inf:
+        return hdist[ix, iy] / vmaxc
+    return _k_hypot(x - gx, y - gy) / vmaxc
+
+
+# COLA DE PRIORIDAD en arrays: montículo binario ordenado por (f, id). Como el id
+# no se repite, el orden de salida está totalmente determinado y es el mismo que
+# daría heapq con tuplas (f, id, …), ocupando veinte veces menos.
+@njit(cache=True)
+def _k_mete(cf, cid, n, f, i):
+    while n > 0:
+        p = (n - 1) >> 1
+        if cf[p] < f or (cf[p] == f and cid[p] < i):
+            break
+        cf[n] = cf[p]; cid[n] = cid[p]
+        n = p
+    cf[n] = f; cid[n] = i
+
+
+@njit(cache=True)
+def _k_saca(cf, cid, n, pose, vel, inst, coste):
+    """Saca el nodo más prometedor de los 'n' de la cola, con su estado."""
+    sale = cid[0]
+    n -= 1
+    f = cf[n]; i = cid[n]; p = 0
+    while True:
+        h = 2 * p + 1
+        if h >= n:
+            break
+        if h + 1 < n and (cf[h + 1] < cf[h]
+                          or (cf[h + 1] == cf[h] and cid[h + 1] < cid[h])):
+            h += 1
+        if f < cf[h] or (f == cf[h] and i < cid[h]):
+            break
+        cf[p] = cf[h]; cid[p] = cid[h]
+        p = h
+    cf[p] = f; cid[p] = i
+    return (int(sale), pose[sale, 0], pose[sale, 1], pose[sale, 2], vel[sale],
+            int(inst[sale]), coste[sale])
+
+
+@njit(cache=True)
+def _k_hijos(x0, y0, th0, v0, k, g, dprev, aprev, acc, dl, subpasos, h, dt,
+             L, amax, vmaxc, vrev, dmax, veh_len, veh_wid, margin, mdin, diag,
+             worldW, worldH, oc, oax, obb, K, blc, blax, blbb, B,
+             rx, roff, rlen, rlw, rrad, R,
+             con_ang, gx, gy, gth, ang_tol, dist_tiro, v_tol, v_man,
+             res_pos, res_ang, res_v, claves, costes, sub,
+             hdist, hnx, hny, hres, r_min, peso, cid, nid,
+             padre, cual, pose, vel, inst, coste, cf, ci, nc):
+    """Abre los hijos de un nodo 'cid' que merecen la pena: los que no chocan y
+    llegan a su celda más baratos que nadie antes. Los añade a los arrays de
+    nodos (a partir de nid + 1) y a la cola (cf, ci), y devuelve cuántos son. La
+    tabla (claves, costes) guarda el mejor coste de cada celda.
+
+    El choque se mira lo ÚLTIMO: es lo más caro con diferencia y la gran mayoría
+    de los hijos se descarta antes por no mejorar su celda."""
     Lm = veh_len + 2.0 * margin
     Wm = veh_wid + 2.0 * margin
     Ld = veh_len + 2.0 * mdin
     Wd = veh_wid + 2.0 * mdin
-    for a in range(A):
-        x = x0; y = y0; th = th0; v = v0
-        ok = 1
-        ac = acc[a]; dl_a = dl[a]
+    nk = k + subpasos
+    n = 0
+    for a in range(acc.shape[0]):
+        ac = acc[a]; delta = dl[a]
+        v = _k_tramo(x0, y0, th0, v0, ac, delta, subpasos, h, L, vmaxc, vrev,
+                     sub)
+        x = sub[subpasos - 1, 0]; y = sub[subpasos - 1, 1]
+        th = sub[subpasos - 1, 2]
+        av = abs(v)
+        d_goal = _k_hypot(x - gx, y - gy) if con_ang else 0.0
+        # PROHIBICIÓN DURA: la búsqueda NO puede generar un nodo DETENIDO
+        # (|v|<v_tol) dentro de la zona de la meta si el rumbo NO coincide
+        # con el de llegada (sentido incluido). Así el coche NUNCA se para
+        # al pasar por la meta mal orientado —sigue de largo y reorienta en
+        # movimiento, o por su conector, que frena él mismo—. Solo puede
+        # llegar a pararse si YA está bien orientado, y esa parada es la
+        # definitiva (la que remata/aparca). Ningún conector necesita que
+        # la búsqueda se detenga antes, así que esto no bloquea maniobras.
+        if con_ang and av < v_tol and d_goal <= dist_tiro:
+            e = th - gth
+            if abs(math.atan2(sin(e), cos(e))) > ang_tol:
+                continue
+        # COSTE = TIEMPO. Una ruta más larga acumula más pasos y sale peor
+        # por sí sola; no se penaliza girar salvo desempates ε.
+        ng = g + dt
+        if v < 0:
+            ng += 0.6 * dt                    # marcha atrás: maniobra indeseada
+        if av < 1e-3 and ac <= 0.0:
+            ng += 0.20 * dt                   # pararse sin motivo cuesta tiempo
+        if con_ang:
+            # PARÓN cerca de la meta: SIEMPRE artefacto del pozo del
+            # heurístico. Ya NINGÚN conector necesita llegar parado —la
+            # maniobra antepone su propio frenado antes de invertir el
+            # sentido—, así que detenerse «por si luego hay que ir marcha
+            # atrás» no aporta nada: se encarece SIN mirar el ángulo. El
+            # coche que pasa recto junto a la meta sigue recto; si toca
+            # invertir, el conector frena él mismo (decisión, no espera).
+            if d_goal <= dist_tiro and av < v_tol:
+                ng += 3.0 * dt * (v_tol - av) / v_tol
+            # ENVOLVENTE DE APROXIMACIÓN (frenado progresivo de "etapa 1"):
+            # llegar a la zona de maniobra (dist_tiro) ya a velocidad de
+            # maniobra. Fuera de la zona la envolvente crece con la
+            # parábola física v² = v_man² + 2·a·d_extra, así el descenso es
+            # gradual, empieza donde toca según v y a_max, y NO depende
+            # del ángulo. Evita entrar tan rápido que no pueda parar y
+            # tenga que dar una vuelta para reintentar.
+            d_ext = d_goal - dist_tiro
+            if d_ext < 0.0:
+                d_ext = 0.0
+            v_env = math.sqrt(v_man * v_man + 2.0 * amax * d_ext)
+            if av > v_env:
+                ng += 2.0 * dt * (av - v_env) / vmaxc
+        ng += 0.10 * dt * abs(delta) / dmax               # ε: prefiere ir recto
+        # ε: sin temblor de volante. Reforzado: mantener el MISMO ángulo
+        # de dirección a lo largo de la curva sale mucho más barato que
+        # ir alternándolo, así la curvatura es estable y el giro sale
+        # limpio (sin volantazos en mitad del arco).
+        ng += 0.30 * dt * abs(delta - dprev)
+        # ε: sin temblor de acelerador (jerk). Sin él, alternar
+        # acelerar/frenar sale gratis (el coste es solo tiempo) y el
+        # planificador encadena frenadas y arranques sin sentido al
+        # girar —bastaba con reducir un poco la velocidad—. Reforzado
+        # para eliminar el "frena y vuelve a arrancar" al entrar en las
+        # curvas. |Δacc|/a_max ∈ {0,1,2}; una inversión +a→−a cuesta
+        # 0.80·dt: disuade el vaivén con firmeza, pero sigue permitiendo
+        # frenar de verdad cuando hace falta.
+        ng += 0.40 * dt * abs(ac - aprev) / amax
+
+        # La misma clave que `Planificador._clave`.
+        clave = (((int(x / res_pos) & 0xFF) << 38)
+                 | ((int(y / res_pos) & 0xFF) << 30)
+                 | ((int((th % (2 * math.pi)) / res_ang) & 0xFF) << 22)
+                 | (((int(np.rint(v / res_v)) + 64) & 0xFF) << 14) | nk)
+        i = _k_hueco(claves, clave)
+        if claves[i] == clave and not ng < costes[i]:
+            continue
+        ok = True
         for sp in range(subpasos):
-            v = min(vmaxc, max(-vrev, v + ac * h))
-            # La rapidez limita el VOLANTE (acoplamiento giro–velocidad): a más
-            # velocidad, menos ángulo de dirección efectivo. El coche opera
-            # DENTRO de ese límite; NO se rebaja la velocidad por la curva —la
-            # única frenada es la realista de aproximación a la meta—.
-            av = v if v >= 0.0 else -v
-            dtn = tan(dl_a * (1.0 - STEER_SPEED_C * (av / vmaxc)))
-            th = th + (1.0 / L) * dtn * (v * h)
-            x = x + cos(th) * v * h
-            y = y + sin(th) * v * h
-            if not _k_free_sb(x, y, th, Lm, Wm, worldW, worldH,
-                              oc, oax, obb, K, blc, blax, blbb, B, diag, margin):
-                ok = 0
+            xs = sub[sp, 0]; ys = sub[sp, 1]; ts = sub[sp, 2]
+            if (not _k_free_sb(xs, ys, ts, Lm, Wm, worldW, worldH, oc, oax, obb,
+                               K, blc, blax, blbb, B, diag, margin)
+                    or _k_hits_dyn(xs, ys, ts, k + sp + 1, Ld, Wd,
+                                   rx, roff, rlen, rlw, rrad, R, diag, mdin)):
+                ok = False
                 break
-            if _k_hits_dyn(x, y, th, k + sp + 1, Ld, Wd,
-                           rx, roff, rlen, rlw, rrad, R, diag, mdin):
-                ok = 0
-                break
-            osub[a, sp, 0] = x; osub[a, sp, 1] = y; osub[a, sp, 2] = th
-        feas[a] = ok
-        ov[a] = v
+        if not ok:
+            continue
+        claves[i] = clave; costes[i] = ng
+        hh = _k_h_tiempo(x, y, hdist, hnx, hny, hres, gx, gy, vmaxc)
+        if con_ang:
+            dx_g = gx - x; dy_g = gy - y
+            if _k_hypot(dx_g, dy_g) > 0.1:
+                e = gth - math.atan2(dy_g, dx_g)
+                err_app = abs(math.atan2(sin(e), cos(e)))
+                e = th - gth
+                err_th = abs(math.atan2(sin(e), cos(e)))
+                # CIERRE DEL POZO: el error de RUMBO respecto al ángulo
+                # de llegada cuesta una reorientación que NO se abarata
+                # al acercarse a la meta (arreglar el rumbo exige al
+                # menos un arco de radio r_min, y para acabar EN la meta
+                # suele hacer falta salir y volver). Antes este término
+                # iba escalado por len/v_max (~medio segundo) y se
+                # desvanecía: un nodo que pasaba junto a la meta MAL
+                # ENCARADO le parecía «casi hecho» a la búsqueda (h≈0),
+                # que entonces se metía en él frenando de paso. Ahora un
+                # rumbo equivocado mantiene h alto —no hay incentivo en
+                # reducir la velocidad si no se va a acabar—; solo el
+                # nodo YA encarado (err_th≈0) tiene h≈0 y «va a acabar».
+                hh += 1.6 * err_th * (r_min / vmaxc)
+                hh += 0.35 * err_app * (veh_len / vmaxc)
+        n += 1
+        i = nid + n
+        padre[i] = cid; cual[i] = a
+        pose[i, 0] = x; pose[i, 1] = y; pose[i, 2] = th
+        vel[i] = v; inst[i] = nk; coste[i] = ng
+        _k_mete(cf, ci, nc + n - 1, ng + peso * hh, i)
+    return n
 
 
 @njit(cache=True)
@@ -2097,6 +2316,7 @@ class Planificador:
         A = len(acciones)
         acc = np.array([ac for ac, _ in acciones], dtype=np.float64)
         dl = np.array([d for _, d in acciones], dtype=np.float64)
+        acc_l, dl_l = acc.tolist(), dl.tolist()
 
         oc, oax, obb = self.env.np_c, self.env.np_ax, self.env.np_bb
         K = oc.shape[0]
@@ -2106,9 +2326,7 @@ class Planificador:
 
         ns = self.subpasos
         h = self.dt / ns
-        feas = np.empty(A, np.int8)
-        osub = np.empty((A, ns, 3))
-        ov = np.empty(A)
+        sub = np.empty((ns, 3))
 
         # Paso a partir del cual todas las reservas están detenidas.
         res_maxlen = 0
@@ -2124,13 +2342,28 @@ class Planificador:
         v_ini = min(self.v_max_c, max(-self.v_rev, v_ini))
         clave0 = self._clave(sx, sy, sth, v_ini, 0)
         nid = 0
-        padre_id = {}
-        arista_id = {}
-        delta_prev = {0: 0.0}
-        acc_prev = {0: 0.0}
         h0 = self._h_time(sx, sy)
-        abierto = [(self.peso_h * h0, 0, sx, sy, sth, v_ini, 0, 0.0)]
-        mejor_g = {clave0: 0.0}
+        # Los nodos, en arrays que crecen: de cada uno, su padre, la acción que
+        # lo creó, pose, velocidad, instante y coste. Las subposes no se guardan:
+        # se recalculan al reconstruir la ruta.
+        padre = np.zeros(1 << 14, np.int32)
+        cual = np.zeros(1 << 14, np.int16)
+        pose = np.zeros((1 << 14, 3))
+        vel, coste = np.zeros(1 << 14), np.zeros(1 << 14)
+        inst = np.zeros(1 << 14, np.int32)
+        pose[0] = sx, sy, sth
+        vel[0] = v_ini
+        # Cola de nodos por abrir, con los 'nc' primeros ocupados.
+        cf, ci = np.zeros(1 << 14), np.zeros(1 << 14, np.int32)
+        cf[0] = self.peso_h * h0
+        nc = 1
+        # Mejor coste con el que se ha llegado a cada celda: una tabla hash en
+        # arrays, para que la puedan consultar los núcleos compilados.
+        claves = np.full(1 << 14, -1, np.int64)
+        costes = np.empty(1 << 14)
+        claves[_k_hueco(claves, clave0)] = clave0
+        costes[_k_hueco(claves, clave0)] = 0.0
+        celdas = 1                        # cota superior de las ocupadas
         expand = 0
         self._exp_ult_maniobra = 0
         self._last_tick = time.perf_counter()
@@ -2192,8 +2425,21 @@ class Planificador:
                 return backup_traj
             return None
 
-        while abierto and expand < self.max_exp and nid < self.max_nodos:
-            _f, cid, x, y, th, v, k, g = heapq.heappop(abierto)
+        def _ruta_hasta(i):
+            """Poses finas desde la salida hasta el nodo i."""
+            tramos = []
+            while i:
+                p = padre[i]
+                _k_tramo(pose[p, 0], pose[p, 1], pose[p, 2], vel[p],
+                         acc[cual[i]], dl[cual[i]], ns, h, L, self.v_max_c,
+                         self.v_rev, sub)
+                tramos.append([tuple(q) for q in sub.tolist()])
+                i = int(p)
+            return [(sx, sy, sth)] + [q for t in reversed(tramos) for q in t]
+
+        while nc and expand < self.max_exp and nid < self.max_nodos:
+            cid, x, y, th, v, k, g = _k_saca(cf, ci, nc, pose, vel, inst, coste)
+            nc -= 1
             expand += 1
 
             # Cierre por ESTANCAMIENTO: hay candidata (precisa o de respaldo) y
@@ -2301,7 +2547,7 @@ class Planificador:
                     kfin_b = bk if bk > res_maxlen else res_maxlen
                     if _k_aparca(bx, by, bth, bk, kfin_b, Ld, Wd,
                                  rx, roff, rlen, rlw, rrad, R, self.diag, self.margen_din):
-                        base = self._reconstruir(padre_id, arista_id, cid, (sx, sy, sth))
+                        base = _ruta_hasta(cid)
                         res = _acepta(base + btail)
                         if res is not None:
                             return res
@@ -2341,8 +2587,7 @@ class Planificador:
                         kmax = kfin_t if kfin_t > res_maxlen else res_maxlen
                         if _k_aparca(fx, fy, fth, kfin_t, kmax, Ld, Wd,
                                      rx, roff, rlen, rlw, rrad, R, self.diag, self.margen_din):
-                            base = self._reconstruir(padre_id, arista_id, cid,
-                                                     (sx, sy, sth))
+                            base = _ruta_hasta(cid)
                             res = _acepta(base + tiro)
                             if res is not None:
                                 return res
@@ -2369,8 +2614,7 @@ class Planificador:
                     kfin = k if k > res_maxlen else res_maxlen
                     if _k_aparca(x, y, th, k, kfin, Ld, Wd,
                                  rx, roff, rlen, rlw, rrad, R, self.diag, self.margen_din):
-                        backup_traj = self._reconstruir(padre_id, arista_id, cid,
-                                                        (sx, sy, sth))
+                        backup_traj = _ruta_hasta(cid)
                         backup_d = d_goal
                         expand_cand = expand      # progreso: respaldo más cercano
 
@@ -2411,7 +2655,7 @@ class Planificador:
                                           res_maxlen)
                 if nm > 0:
                     maniobra = [(pm[i, 0], pm[i, 1], pm[i, 2]) for i in range(nm)]
-                    base = self._reconstruir(padre_id, arista_id, cid, (sx, sy, sth))
+                    base = _ruta_hasta(cid)
                     res = _acepta(base + maniobra)
                     if res is not None:
                         return res
@@ -2419,116 +2663,27 @@ class Planificador:
             if k >= self.k_max:
                 continue
 
-            dprev = delta_prev.get(cid, 0.0)
-            aprev = acc_prev.get(cid, 0.0)
-            _k_expand(x, y, th, v, k, acc, dl, ns, h, L, self.a_max,
-                      self.v_max_c, self.v_rev, self._len, self._wid,
-                      self.margen, self.margen_din, self.diag, W, H,
-                      oc, oax, obb, K, blc, blax, blbb, B,
-                      rx, roff, rlen, rlw, rrad, R, feas, osub, ov)
-
-            for ai in range(A):
-                if not feas[ai]:
-                    continue
-                delta = dl[ai]
-                nv = ov[ai]
-                nx = osub[ai, ns - 1, 0]
-                ny = osub[ai, ns - 1, 1]
-                nth = osub[ai, ns - 1, 2]
-                nk = k + ns
-                # PROHIBICIÓN DURA: la búsqueda NO puede generar un nodo DETENIDO
-                # (|v|<v_tol) dentro de la zona de la meta si el rumbo NO coincide
-                # con el de llegada (sentido incluido). Así el coche NUNCA se para
-                # al pasar por la meta mal orientado —sigue de largo y reorienta en
-                # movimiento, o por su conector, que frena él mismo—. Solo puede
-                # llegar a pararse si YA está bien orientado, y esa parada es la
-                # definitiva (la que remata/aparca). Ningún conector necesita que
-                # la búsqueda se detenga antes, así que esto no bloquea maniobras.
-                if con_ang and abs(nv) < self.v_tol:
-                    if (math.hypot(nx - gx, ny - gy) <= self.dist_tiro
-                            and abs(ang_norm(nth - gth)) > ang_tol_din):
-                        continue
-                # COSTE = TIEMPO. Una ruta más larga acumula más pasos y sale peor
-                # por sí sola; no se penaliza girar salvo desempates ε.
-                ng = g + self.dt
-                if nv < 0:
-                    ng += 0.6 * self.dt               # marcha atrás: maniobra indeseada
-                if abs(nv) < 1e-3 and acc[ai] <= 0.0:
-                    ng += 0.20 * self.dt              # pararse sin motivo cuesta tiempo
-                if con_ang:
-                    d_goal_next = math.hypot(nx - gx, ny - gy)
-                    av_n = abs(nv)
-                    # PARÓN cerca de la meta: SIEMPRE artefacto del pozo del
-                    # heurístico. Ya NINGÚN conector necesita llegar parado —la
-                    # maniobra antepone su propio frenado antes de invertir el
-                    # sentido—, así que detenerse «por si luego hay que ir marcha
-                    # atrás» no aporta nada: se encarece SIN mirar el ángulo. El
-                    # coche que pasa recto junto a la meta sigue recto; si toca
-                    # invertir, el conector frena él mismo (decisión, no espera).
-                    if d_goal_next <= self.dist_tiro and av_n < self.v_tol:
-                        ng += 3.0 * self.dt * (self.v_tol - av_n) / self.v_tol
-                    # ENVOLVENTE DE APROXIMACIÓN (frenado progresivo de "etapa 1"):
-                    # llegar a la zona de maniobra (dist_tiro) ya a velocidad de
-                    # maniobra. Fuera de la zona la envolvente crece con la
-                    # parábola física v² = v_man² + 2·a·d_extra, así el descenso es
-                    # gradual, empieza donde toca según v y a_max, y NO depende
-                    # del ángulo. Evita entrar tan rápido que no pueda parar y
-                    # tenga que dar una vuelta para reintentar.
-                    v_man_c = V_MAN_FRAC * self.v_max_c
-                    d_ext = d_goal_next - self.dist_tiro
-                    if d_ext < 0.0:
-                        d_ext = 0.0
-                    v_env = math.sqrt(v_man_c * v_man_c + 2.0 * self.a_max * d_ext)
-                    if av_n > v_env:
-                        ng += 2.0 * self.dt * (av_n - v_env) / self.v_max_c
-                ng += 0.10 * self.dt * abs(delta) / dmax          # ε: prefiere ir recto
-                # ε: sin temblor de volante. Reforzado: mantener el MISMO ángulo
-                # de dirección a lo largo de la curva sale mucho más barato que
-                # ir alternándolo, así la curvatura es estable y el giro sale
-                # limpio (sin volantazos en mitad del arco).
-                ng += 0.30 * self.dt * abs(delta - dprev)
-                # ε: sin temblor de acelerador (jerk). Sin él, alternar
-                # acelerar/frenar sale gratis (el coste es solo tiempo) y el
-                # planificador encadena frenadas y arranques sin sentido al
-                # girar —bastaba con reducir un poco la velocidad—. Reforzado
-                # para eliminar el "frena y vuelve a arrancar" al entrar en las
-                # curvas. |Δacc|/a_max ∈ {0,1,2}; una inversión +a→−a cuesta
-                # 0.80·dt: disuade el vaivén con firmeza, pero sigue permitiendo
-                # frenar de verdad cuando hace falta.
-                ng += 0.40 * self.dt * abs(acc[ai] - aprev) / self.a_max
-                key = self._clave(nx, ny, nth, nv, nk)
-                prev_g = mejor_g.get(key)
-                if prev_g is None or ng < prev_g:
-                    mejor_g[key] = ng
-                    nid += 1
-                    padre_id[nid] = cid
-                    arista_id[nid] = osub[ai].copy()
-                    delta_prev[nid] = delta
-                    acc_prev[nid] = acc[ai]
-                    hh = self._h_time(nx, ny)
-                    if con_ang:
-                        dx_g = gx - nx; dy_g = gy - ny
-                        d_g = math.hypot(dx_g, dy_g)
-                        if d_g > 0.1:
-                            ang_to_g = math.atan2(dy_g, dx_g)
-                            err_app = abs(ang_norm(gth - ang_to_g))
-                            err_th = abs(ang_norm(nth - gth))
-                            # CIERRE DEL POZO: el error de RUMBO respecto al ángulo
-                            # de llegada cuesta una reorientación que NO se abarata
-                            # al acercarse a la meta (arreglar el rumbo exige al
-                            # menos un arco de radio r_min, y para acabar EN la meta
-                            # suele hacer falta salir y volver). Antes este término
-                            # iba escalado por len/v_max (~medio segundo) y se
-                            # desvanecía: un nodo que pasaba junto a la meta MAL
-                            # ENCARADO le parecía «casi hecho» a la búsqueda (h≈0),
-                            # que entonces se metía en él frenando de paso. Ahora un
-                            # rumbo equivocado mantiene h alto —no hay incentivo en
-                            # reducir la velocidad si no se va a acabar—; solo el
-                            # nodo YA encarado (err_th≈0) tiene h≈0 y «va a acabar».
-                            hh += 1.6 * err_th * (r_min / self.v_max_c)
-                            hh += 0.35 * err_app * (self._len / self.v_max_c)
-                    heapq.heappush(abierto,
-                                   (ng + peso_din * hh, nid, nx, ny, nth, nv, nk, ng))
+            if 2 * (celdas + A) > claves.shape[0]:
+                claves, costes = _k_agrandar(claves, costes)
+            if nid + A >= len(padre):
+                padre, cual, pose, vel, inst, coste, cf, ci = (
+                    np.concatenate((q, np.zeros_like(q)))
+                    for q in (padre, cual, pose, vel, inst, coste, cf, ci))
+            m = _k_hijos(x, y, th, v, k, g, dl_l[cual[cid]] if cid else 0.0,
+                         acc_l[cual[cid]] if cid else 0.0, acc, dl, ns, h,
+                         self.dt, L, self.a_max, self.v_max_c, self.v_rev, dmax,
+                         self._len, self._wid, self.margen, self.margen_din,
+                         self.diag, W, H, oc, oax, obb, K, blc, blax, blbb, B,
+                         rx, roff, rlen, rlw, rrad, R, con_ang, gx, gy, gth,
+                         ang_tol_din, self.dist_tiro, self.v_tol,
+                         V_MAN_FRAC * self.v_max_c, self.res_pos, self.res_ang,
+                         self.res_v, claves, costes, sub, self._hdist,
+                         self._occ_nx, self._occ_ny, self.h_res, r_min,
+                         peso_din, cid, nid, padre, cual, pose, vel, inst,
+                         coste, cf, ci, nc)
+            celdas += m
+            nid += m
+            nc += m
 
         # Búsqueda agotada: si hay alguna candidata (precisa relajada o parada
         # de respaldo), vale la mejor de ellas.
@@ -2539,26 +2694,13 @@ class Planificador:
             return fb
         # Frontera vacía → no existe ruta (definitivo). Si quedaban nodos, se
         # alcanzó el techo de nodos/expansiones → resultado inconcluso.
-        if not abierto:
+        if not nc:
             self.motivo = "sin_ruta"          # sin salida: algo lo bloquea
         elif nid >= self.max_nodos:
             self.motivo = "techo_nodos"       # agotó el presupuesto de nodos
         else:
             self.motivo = "limite"            # agotó expansiones/tiempo
         return None
-
-    def _reconstruir(self, padre_id, arista_id, cid, inicio):
-        tramos = []
-        while cid in padre_id:
-            tramos.append(arista_id[cid])
-            cid = padre_id[cid]
-        tramos.reverse()
-        traj = [(inicio[0], inicio[1], inicio[2])]
-        for t in tramos:
-            for r in t:
-                traj.append((r[0], r[1], r[2]))
-        return traj
-
 
 def warmup():
     """Fuerza la compilación de los kernels con datos mínimos, para que la primera
@@ -2570,10 +2712,17 @@ def warmup():
     rlen = np.array([1], np.int64); rlw = np.array([[1.3, 0.7]])
     rrad = np.array([1.5])
     acc = np.array([1.0, 0.0]); dl = np.array([0.1, -0.1])
-    feas = np.empty(2, np.int8); osub = np.empty((2, 4, 3)); ov = np.empty(2)
-    _k_expand(2.0, 2.0, 0.0, 0.0, 0, acc, dl, 4, 0.1, 0.7, 1.0,
-              2.5, 1.25, 1.3, 0.7, 0.1, 0.15, 1.48, W, H,
-              oc, oax, obb, 1, eb, eb, ebb, 0, rx, roff, rlen, rlw, rrad, 1, feas, osub, ov)
+    claves, costes = _k_agrandar(np.full(8, -1, np.int64), np.empty(8))
+    _k_hijos(2.0, 2.0, 0.0, 0.0, 0, 0.0, 0.0, 0.0, acc, dl, 4, 0.1, 0.4, 0.7,
+             1.0, 2.5, 1.25, 0.6, 1.3, 0.7, 0.1, 0.15, 1.48, W, H,
+             oc, oax, obb, 1, eb, eb, ebb, 0, rx, roff, rlen, rlw, rrad, 1,
+             1, 6.0, 6.0, 0.0, 0.2, 1.3, 0.1, 1.0, 0.25, 0.14, 0.3,
+             claves, costes, np.empty((4, 3)), np.ones((9, 9)), 9, 9, 0.5, 1.0,
+             1.1, 0, 0, np.zeros(4, np.int32), np.zeros(4, np.int16),
+             np.zeros((4, 3)), np.zeros(4), np.zeros(4, np.int32), np.zeros(4),
+             np.zeros(4), np.zeros(4, np.int32), 0)
+    _k_saca(np.zeros(4), np.zeros(4, np.int32), 1, np.zeros((4, 3)),
+            np.zeros(4), np.zeros(4, np.int32), np.zeros(4))
     _k_tiro(2.0, 2.0, 0.0, 0.0, 0, 6.0, 6.0, 0.0, 1, 0.2,
             0.7, 0.6, 2.0, 2.5, 1.0, 1.6, 0.45, 0.1,
             1.3, 0.7, 0.1, 0.15, 1.48, W, H, oc, oax, obb, 1,
@@ -3013,6 +3162,7 @@ def evaluar_ordenes_hornadas(env, vehiculos, ordenes, reservas_base,
                         f"(corta en {umbral}) · {detalle}")
                 time.sleep(0.02)
     finally:
+        parar.value = 1            # si se cancela, que los procesos no sigan
         try:
             ex.shutdown(wait=False, cancel_futures=True)
         except TypeError:          # cancel_futures: Python < 3.9

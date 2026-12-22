@@ -432,7 +432,7 @@ entrenamientos y de las pausas realizadas.
 ## Modelo publicado al cerrar la fase 8
 
 Este modelo es anterior a la corrección de las etiquetas de giro. Las redes de
-las fases 9 y 10 lo superan en selección, y la que se elija al terminar el ajuste
+las fases 9 a 11 lo superan en selección, y la que se elija al terminar el ajuste
 de DART ocupará su lugar.
 
 La configuración elegida tiene 5 capas ocultas de 2.048 neuronas, activación
@@ -652,9 +652,9 @@ Media de tres semillas en selección (base sin DART: `0,299–0,310`):
 
 La cantidad de muestras manda: con cualquier perturbación, más muestras dan
 mejor nota, sin señales de techo todavía. La fuerza de la perturbación apenas
-importa entre la mitad y la normal, y la doble queda algo peor. Muchos afinados
-eligieron la última época evaluada (60), así que también podrían aprovechar más
-épocas.
+importa entre la mitad y la normal, y la doble queda algo peor. Nueve de los 27
+afinados eligieron la última época evaluada (60), así que también podrían
+aprovechar más épocas.
 
 ### Fase 12: afinado con DART a fondo
 
@@ -669,6 +669,11 @@ semillas (`dart_barrido.py --tanda 12`). Son siete variantes y 21 entrenamientos
 - **Red:** las otras dos configuraciones de la fase 10, también con cuatro
   muestras por instante.
 
+La época de cada afinado se elige aquí entre diez mediciones, frente a las seis de
+la fase 11, y eso por sí solo sube un poco la nota. Las comparaciones entre
+variantes de esta fase no se ven afectadas; para comparar 60 y 100 épocas se
+usará también la nota de la última época.
+
 Los resultados se añadirán aquí cuando termine la tanda.
 
 **DAgger** —dejar conducir a la red y pedir al planificador la acción correcta en
@@ -680,13 +685,62 @@ nuevo, se presentará como una segunda apertura.
 
 # Parte III — Aprendizaje por refuerzo
 
-La tercera parte desarrollará un agente que aprenderá al interactuar con el
-simulador y recibirá recompensa por llegar, mantener márgenes de seguridad,
-evitar bloqueos y completar la flota con poco tiempo.
+La red deja de copiar rutas: conduce en el simulador, recibe recompensa por lo que
+consigue y repite más lo que sale bien. El método es PPO, y el código está en
+`Apr Refor/`.
 
-Aquí están las mayores expectativas de relación entre calidad y tiempo: una vez
-entrenada, la política debería conservar la rapidez de una red neuronal y, al
-aprender de las consecuencias de sus propios actos, corregir parte de la
-fragilidad del aprendizaje puramente supervisado. Esa hipótesis tendrá que
-validarse con los mismos conjuntos fijos, métricas de colisión y mediciones de
-tiempo usadas en la segunda parte.
+## Cómo está planteado
+
+- **Todos deciden a la vez.** Cada vehículo usa la misma red y solo ve su propio
+  entorno. No hay orden de planificación.
+- **Flotas variadas.** De 1 a 20 vehículos de tamaños y límites distintos, sobre el
+  mapa actual, con escenarios nuevos continuamente.
+- **Decisión ajustable.** La red devuelve hasta 1 s de controles y `ejecuta` dice
+  cuántos pasos se cumplen antes de volver a decidir.
+- **Sin freno de emergencia.** Solo se añadirá si el aprendizaje no basta para
+  dejar los choques en cero.
+
+La red ve lo mismo que la supervisada, más quién manda sobre quién y una *guía*: la
+distancia y la dirección del camino hasta la meta, calculadas sobre el mapa.
+
+## Recompensa
+
+| Qué ocurre | Efecto |
+| --- | --- |
+| Pasa un segundo sin llegar | Castigo pequeño. No hay otro por «no llegar» |
+| Choca | Lo peor posible: siempre más caro que esperar para siempre |
+| Llega | Premio, mayor cuanto más centrado y, después, mejor orientado |
+| Avanza por el camino a la meta | Premio pequeño que orienta al principio |
+
+El tiempo que se castiga es el propio y el de los demás, según las preferencias:
+
+| Modo | De quién es el tiempo que importa |
+| --- | --- |
+| Global | De todos por igual: mínima suma |
+| Secuencial y prioridades | Del que va antes en el orden |
+| Grupos absolutos (ambulancias, luego policía) | Solo el propio y el de quien esté por encima; los demás se apartan |
+| Grupos preferentes | Como los comunes, pero su tiempo pesa más |
+
+Dentro de un grupo puede haber preferencias individuales o contar solo la suma.
+
+## Experimentos
+
+1. **Partir de la mejor red supervisada o desde cero** (`experimento.py`): misma
+   red, misma recompensa y misma práctica, con tres semillas cada una.
+2. **Hiperparámetros con Optuna** (`buscar_rl.py`): vecinos, frecuencia de decisión,
+   dropout, recompensa y, desde cero, también el tamaño de la red.
+3. **Generalización** (`evaluar_rl.py --grandes`): flotas de 10 a 30 vehículos
+   comparadas con Hybrid A* en los mismos escenarios (`grandes.py`).
+
+La práctica se mide en horas de vehículo conducidas, no en ajustes, para que la
+comparación sea justa entre redes que deciden con distinta frecuencia.
+
+## Archivos
+
+| Archivo | Para qué |
+| --- | --- |
+| `simulador.py`, `mapa.py`, `casos.py` | Miles de flotas a la vez, choques, recompensa y sorteo de escenarios |
+| `red.py`, `entrenar_rl.py` | La red y su entrenamiento, reanudable si se corta |
+| **`interfaz.bat`**, `interfaz.py` | Todo en una pantalla: la lista de modelos según se entrenan, el mapa para verlos conducir y los botones de los trabajos |
+| `trabajos.py` | Lo que hacen esos botones: empezar, pausar y medir el avance |
+| `verificar_rl.py` | Comprueba que la física y las entradas son las del supervisado |

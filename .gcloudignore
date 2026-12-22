@@ -23,4 +23,10 @@ multi_v_evo.py
 # mapas/mapa_entrenamiento.json, que NO casa con estos patrones)
 mapas/*
 !mapas/mapa_entrenamiento.json
-Apr Superv/rutas/*.csv
+Apr Superv local/rutas/
+Apr Superv local/modelos/
+
+# Datasets, muestras y modelos de la nube: son gigabytes y las tareas los leen
+# del bucket, no de la imagen.
+Apr Superv nube/datos/
+
